@@ -1,10 +1,9 @@
 import urllib.parse
+import requests
 import feedparser
-import yfinance as yf
 import pandas as pd
 from vertex_client import analyze_stocks_with_gemini
 
-# High-liquidity intraday universes (Add more Nifty F&O or US tickers anytime)
 WATCHLIST = {
     "IN": [
         "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
@@ -17,6 +16,31 @@ WATCHLIST = {
     ]
 }
 
+# Persistent session with real browser headers to bypass Cloud Run IP blocks
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json"
+})
+
+def fetch_ohlcv_direct(ticker: str) -> pd.DataFrame:
+    """Fetches 1-month daily OHLCV directly from Yahoo v8 Chart API (Cloud Run safe)."""
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?range=1mo&interval=1d"
+    resp = SESSION.get(url, timeout=8)
+    resp.raise_for_status()
+    data = resp.json()
+    
+    result = data["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+    df = pd.DataFrame({
+        "Open": quote["open"],
+        "High": quote["high"],
+        "Low": quote["low"],
+        "Close": quote["close"],
+        "Volume": quote["volume"]
+    })
+    return df.dropna()
+
 def fetch_free_news(ticker: str, market: str) -> list[str]:
     clean_name = ticker.replace(".NS", "")
     query = f"{clean_name} stock NSE" if market == "IN" else f"{clean_name} stock"
@@ -28,14 +52,11 @@ def fetch_free_news(ticker: str, market: str) -> list[str]:
 
 def run_intraday_screener(market: str = "IN", top_n: int = 8) -> list[dict]:
     tickers = WATCHLIST.get(market, WATCHLIST["IN"])
-    
-    # 1. Pull last 20 days of OHLCV data in one batch
-    data = yf.download(tickers, period="20d", group_by="ticker", progress=False)
-    
     quant_list = []
+
     for ticker in tickers:
         try:
-            df = data[ticker].dropna()
+            df = fetch_ohlcv_direct(ticker)
             if len(df) < 15:
                 continue
 
@@ -50,7 +71,7 @@ def run_intraday_screener(market: str = "IN", top_n: int = 8) -> list[dict]:
             curr_vol = float(df["Volume"].iloc[-1])
             rvol = curr_vol / avg_vol if avg_vol > 0 else 1.0
 
-            # Math: 14-Day ATR % (Volatility check so you cover Groww brokerage)
+            # Math: 14-Day ATR %
             high_low = df["High"] - df["Low"]
             high_close = (df["High"] - df["Close"].shift()).abs()
             low_close = (df["Low"] - df["Close"].shift()).abs()
@@ -69,7 +90,8 @@ def run_intraday_screener(market: str = "IN", top_n: int = 8) -> list[dict]:
                 "atr_pct": round(atr_pct, 2),
                 "score": round(score, 2)
             })
-        except Exception:
+        except Exception as e:
+            print(f"Error fetching {ticker}: {e}")
             continue
 
     # 2. Sort & Filter Top N in Python
