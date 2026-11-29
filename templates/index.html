@@ -2,164 +2,223 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Groww Intraday & Delivery Assistant</title>
+    <title>Groww Intraday & Delivery Scanner</title>
     <style>
         body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; margin: 0; }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 15px; }
-        .btn { padding: 10px 18px; background: #334155; color: white; text-decoration: none; border-radius: 6px; font-weight: bold; margin-left: 8px; }
-        .btn.active { background: #2563eb; }
-        
-        .rules-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-top: 15px; }
-        .rule-card { background: #1e293b; border: 1px solid #334155; padding: 12px 15px; border-radius: 8px; font-size: 13px; color: #cbd5e1; }
-        .rule-card strong { color: #f8fafc; }
+        .control-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; background: #1e293b; padding: 16px 20px; border-radius: 10px; border: 1px solid #334155; gap: 15px; }
+        .form-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+        select, button { padding: 10px 14px; border-radius: 6px; font-size: 14px; font-weight: bold; border: 1px solid #475569; }
+        select { background: #0f172a; color: #f8fafc; }
+        button { background: #2563eb; color: white; border: none; cursor: pointer; }
+        button:hover { background: #1d4ed8; }
+        button:disabled { background: #475569; cursor: wait; }
 
-        h3 { margin-top: 28px; margin-bottom: 10px; }
+        .rules-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-top: 15px; }
+        .rule-card { background: #1e293b; border: 1px solid #334155; padding: 12px; border-radius: 8px; font-size: 13px; color: #cbd5e1; }
+        .bullish { color: #4ade80; font-weight: bold; }
+        .bearish { color: #f87171; font-weight: bold; }
+
+        h3 { margin-top: 26px; margin-bottom: 10px; }
         table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; margin-bottom: 20px; }
-        th, td { padding: 12px; border-bottom: 1px solid #334155; text-align: left; font-size: 14px; }
-        th { background: #020617; color: #94a3b8; font-size: 12px; text-transform: uppercase; }
+        th, td { padding: 11px; border-bottom: 1px solid #334155; text-align: left; font-size: 13px; vertical-align: top; }
+        th { background: #020617; color: #94a3b8; font-size: 11px; text-transform: uppercase; }
 
         .row-green { background: rgba(22, 163, 74, 0.18); border-left: 6px solid #22c55e; }
-        .badge-green { background: #16a34a; color: white; padding: 5px 10px; border-radius: 4px; font-weight: bold; font-size: 12px; }
+        .badge-green { background: #16a34a; color: white; padding: 5px 9px; border-radius: 4px; font-weight: bold; font-size: 11px; display: inline-block; }
         .row-red { background: rgba(220, 38, 38, 0.16); border-left: 6px solid #ef4444; }
-        .badge-red { background: #dc2626; color: white; padding: 4px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }
-        .badge-neutral { background: #475569; color: #e2e8f0; padding: 4px 8px; border-radius: 4px; font-size: 12px; }
+        .badge-red { background: #dc2626; color: white; padding: 4px 8px; border-radius: 4px; font-weight: bold; font-size: 11px; }
+        .badge-neutral { background: #475569; color: #e2e8f0; padding: 4px 8px; border-radius: 4px; font-size: 11px; }
+        .tech-pill { display: inline-block; background: #0f172a; border: 1px solid #334155; padding: 2px 6px; border-radius: 4px; font-size: 11px; margin: 2px 2px 0 0; color: #cbd5e1; }
+        .pill-ok { border-color: #22c55e; color: #86efac; }
         .profit-box { color: #4ade80; font-weight: bold; font-size: 15px; }
-        .empty-box { background: #1e293b; padding: 14px; border-radius: 6px; color: #94a3b8; border: 1px dashed #475569; }
+        .idle-box { text-align: center; padding: 60px 20px; background: #1e293b; border-radius: 10px; margin-top: 25px; border: 1px dashed #475569; }
+        .error-banner { background: #7f1d1d; color: #fecaca; padding: 10px 15px; border-radius: 6px; margin-top: 15px; font-size: 13px; }
     </style>
 </head>
 <body>
-    <div class="header">
+    <!-- CONTROL BAR: SELECT MARKET + GEMINI 4 MODEL + SUBMIT -->
+    <form method="POST" action="/" class="control-bar" onsubmit="document.getElementById('scanBtn').disabled=true; document.getElementById('scanBtn').innerText='⏳ Scanning 12 Parameters + AI...';">
         <div>
-            <h2 style="margin:0;">Groww Personal Stock Manager ({{ market }})</h2>
-            <small style="color:#94a3b8;">Assumed Capital per Trade: {{ data.currency }}{{ data.capital }} | Only showing Green if Profit Probability &ge; 75%</small>
+            <h2 style="margin:0;">Groww Stock Command Center</h2>
+            <small style="color:#94a3b8;">Zero credits consumed until you click Submit</small>
         </div>
-        <div>
-            <a href="/?market=IN" class="btn {% if market == 'IN' %}active{% endif %}">🇮🇳 NSE India</a>
-            <a href="/?market=US" class="btn {% if market == 'US' %}active{% endif %}">🇺🇸 US Tech</a>
+        <div class="form-controls">
+            <label>Market:
+                <select name="market">
+                    <option value="IN" {% if market == 'IN' %}selected{% endif %}>🇮🇳 NSE India</option>
+                    <option value="US" {% if market == 'US' %}selected{% endif %}>🇺🇸 US Tech</option>
+                </select>
+            </label>
+            <label>AI Model:
+                <select name="model_name">
+                    {% for value, label in models %}
+                    <option value="{{ value }}" {% if selected_model == value %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <button type="submit" id="scanBtn">🚀 Run Stock Scanner</button>
         </div>
-    </div>
+    </form>
 
-    <!-- GROWW FEE & HOLDING RULES SUMMARY -->
+    {% if not data %}
+    <!-- IDLE STATE: ZERO API CALLS MADE -->
+    <div class="idle-box">
+        <h2>Ready to Scan</h2>
+        <p style="color:#94a3b8;">Select your <strong>Market</strong> and <strong>Gemini 4 Model</strong> above, then click <strong>🚀 Run Stock Scanner</strong>.</p>
+        <p style="color:#64748b; font-size:13px;">Calculates RVOL, VWAP, RSI(14), EMA 9/20, PDH/PDL Breakout, Support/Resistance, ATR(14), Spread Liquidity, Market Index Trend &amp; News.</p>
+    </div>
+    {% else %}
+
+    {% if data.ai_error %}
+    <div class="error-banner">
+        ⚠️ <strong>Gemini Model Notice ({{ data.model_used }}):</strong> {{ data.ai_error }} — Showing pure 12-parameter Python quantitative fallback results.
+    </div>
+    {% endif %}
+
+    <!-- MARKET TREND + GROWW RULES -->
     <div class="rules-grid">
+        <div class="rule-card">
+            <strong>📊 Broad Market Trend ({{ data.market_trend.index }}):</strong><br>
+            <span class="{% if data.market_trend.trend == 'BULLISH' %}bullish{% else %}bearish{% endif %}">
+                {{ data.market_trend.trend }} ({{ data.market_trend.change_pct }}%)
+            </span> | Level: {{ data.market_trend.level }}<br>
+            <small>Model: <strong>{{ data.model_used }}</strong></small>
+        </div>
         <div class="rule-card" style="border-left: 4px solid #38bdf8;">
-            <strong>⚡ Intraday Rules (Same Day):</strong> Brokerage 0.1% (max ₹20/order) | STT: 0.025% (Sell only) | Stamp: 0.003% (Buy).<br>
-            <span style="color:#fbbf24;">⚠️ Square off before 3:20 PM IST to avoid ₹50 + GST penalty! Leverage available.</span>
+            <strong>⚡ Intraday (Same Day):</strong> STT 0.025% (Sell) | Stamp 0.003% | Brok max ₹20.<br>
+            <span style="color:#fbbf24;">⏰ Square off before 3:20 PM IST (avoids ₹50+GST fee).</span>
         </div>
         <div class="rule-card" style="border-left: 4px solid #a855f7;">
-            <strong>📦 Swing / Delivery Rules (Hold 2–3 Days):</strong> Brokerage 0.1% (max ₹20/order) | STT: 0.1% (Buy &amp; Sell) | Stamp: 0.015% (Buy).<br>
-            <span style="color:#c084fc;">✅ 100% Cash Value (Demat) — No 3:20 PM auto square-off penalty. Aiming ~3.5%+ target to beat STT.</span>
+            <strong>📦 Delivery (2–3 Days):</strong> STT 0.1% (Buy+Sell) | Stamp 0.015% | Brok max ₹20.<br>
+            <span style="color:#c084fc;">✅ 100% Cash. Aiming ~3.5%+ target to beat STT.</span>
         </div>
     </div>
 
-    <!-- TABLE 1: INTRADAY TRADES (SAME DAY, >=75% PROBABILITY) -->
-    <h3 style="color: #4ade80;">⚡ 1. Best Intraday Trades Today (Same Day — 75%+ Win Chance)</h3>
+    <!-- TABLE 1: INTRADAY >= 75% -->
+    <h3 style="color: #4ade80;">⚡ 1. Best Intraday Trades Today (75%+ Profit Chance)</h3>
     {% if data.intraday %}
     <table>
         <thead>
             <tr>
                 <th>Action</th>
-                <th>Stock</th>
-                <th>Win Chance</th>
-                <th>Entry</th>
-                <th>Intraday Target</th>
-                <th>Stop Loss</th>
-                <th>Qty</th>
-                <th>Groww Intraday Fees</th>
-                <th>Net Profit</th>
-                <th>Why Trade Intraday?</th>
+                <th>Stock &amp; Score</th>
+                <th>Key Technicals (12 Params)</th>
+                <th>Entry / Target / SL</th>
+                <th>S / R Zones</th>
+                <th>Fees &amp; Net Profit ({{ data.currency }}{{ data.capital }})</th>
+                <th>Why Trade?</th>
             </tr>
         </thead>
         <tbody>
             {% for s in data.intraday %}
             <tr class="row-green">
-                <td><span class="badge-green">{{ s.direction }} INTRADAY</span></td>
-                <td><strong>{{ s.ticker }}</strong><br><small>RVOL: {{ s.rvol }}x</small></td>
-                <td><strong>{{ s.win_prob }}%</strong></td>
-                <td>{{ data.currency }}{{ s.price }}</td>
-                <td style="color:#4ade80; font-weight:bold;">{{ data.currency }}{{ s.target_price }}</td>
-                <td style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</td>
-                <td>{{ s.qty }}</td>
-                <td style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</td>
-                <td class="profit-box">+{{ data.currency }}{{ s.net_profit }}</td>
+                <td><span class="badge-green">{{ s.direction }} INTRADAY</span><br><br><strong>{{ s.win_prob }}% Win</strong></td>
+                <td><strong>{{ s.ticker }}</strong><br><small>RVOL: {{ s.rvol }}x<br>Mom: {{ s.momentum_pct }}%</small></td>
+                <td>
+                    <span class="tech-pill {% if s.above_vwap %}pill-ok{% endif %}">{% if s.above_vwap %}Above{% else %}Below{% endif %} VWAP ({{ s.vwap }})</span>
+                    <span class="tech-pill {% if s.rsi_14 >= 50 and s.rsi_14 <= 70 %}pill-ok{% endif %}">RSI: {{ s.rsi_14 }}</span>
+                    <span class="tech-pill {% if s.ema_bullish %}pill-ok{% endif %}">EMA9 {% if s.ema_bullish %}&gt;{% else %}&lt;{% endif %} EMA20</span>
+                    {% if s.pdh_breakout %}<span class="tech-pill pill-ok">PDH Breakout</span>{% endif %}
+                    <span class="tech-pill">Spread: {{ s.spread_quality }}</span>
+                </td>
+                <td>
+                    Entry: <strong>{{ data.currency }}{{ s.price }}</strong><br>
+                    Target: <strong style="color:#4ade80;">{{ data.currency }}{{ s.target_price }}</strong><br>
+                    SL: <span style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</span>
+                </td>
+                <td>Sup: {{ s.support }}<br>Res: {{ s.resistance }}<br><small>PDH: {{ s.pdh }} / PDL: {{ s.pdl }}</small></td>
+                <td>
+                    Qty: {{ s.qty }}<br>
+                    Fees: <span style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</span><br>
+                    Net: <span class="profit-box">+{{ data.currency }}{{ s.net_profit }}</span>
+                </td>
                 <td>{{ s.reason }}</td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
     {% else %}
-    <div class="empty-box">🛡️ No Intraday stock meets the strict 75%+ profit chance right now. Do not force intraday trades.</div>
+    <p style="background:#1e293b; padding:12px; border-radius:6px; color:#94a3b8;">🛡️ No Intraday stock meets the strict 75%+ profit threshold right now.</p>
     {% endif %}
 
-    <!-- TABLE 2: DELIVERY / SWING TRADES (2-3 DAYS, >=75% PROBABILITY) -->
-    <h3 style="color: #4ade80;">📦 2. Best Delivery / Swing Trades (Hold 2–3 Days — 75%+ Win Chance)</h3>
+    <!-- TABLE 2: DELIVERY 2-3 DAYS >= 75% -->
+    <h3 style="color: #4ade80;">📦 2. Best Delivery / Swing Trades — Hold 2–3 Days (75%+ Profit Chance)</h3>
     {% if data.delivery %}
     <table>
         <thead>
             <tr>
                 <th>Action</th>
                 <th>Stock</th>
-                <th>Win Chance</th>
-                <th>Buy Price</th>
-                <th>2–3 Day Target</th>
-                <th>Stop Loss</th>
-                <th>Qty (100% Cash)</th>
-                <th>Groww Delivery Fees</th>
-                <th>Net Profit</th>
+                <th>Key Technicals</th>
+                <th>Buy / Target / SL</th>
+                <th>S / R Zones</th>
+                <th>Fees &amp; Net Profit ({{ data.currency }}{{ data.capital }})</th>
                 <th>Why Hold 2–3 Days?</th>
             </tr>
         </thead>
         <tbody>
             {% for s in data.delivery %}
             <tr class="row-green">
-                <td><span class="badge-green">BUY DELIVERY</span></td>
-                <td><strong>{{ s.ticker }}</strong><br><small>Uptrend: Yes</small></td>
-                <td><strong>{{ s.win_prob }}%</strong></td>
-                <td>{{ data.currency }}{{ s.price }}</td>
-                <td style="color:#4ade80; font-weight:bold;">{{ data.currency }}{{ s.target_price }}</td>
-                <td style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</td>
-                <td>{{ s.qty }}</td>
-                <td style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</td>
-                <td class="profit-box">+{{ data.currency }}{{ s.net_profit }}</td>
+                <td><span class="badge-green">BUY DELIVERY</span><br><br><strong>{{ s.win_prob }}% Win</strong></td>
+                <td><strong>{{ s.ticker }}</strong><br><small>RVOL: {{ s.rvol }}x<br>ATR: {{ s.atr_pct }}%</small></td>
+                <td>
+                    <span class="tech-pill {% if s.above_vwap %}pill-ok{% endif %}">VWAP: {{ s.vwap }}</span>
+                    <span class="tech-pill {% if s.rsi_14 >= 50 and s.rsi_14 <= 70 %}pill-ok{% endif %}">RSI: {{ s.rsi_14 }}</span>
+                    <span class="tech-pill {% if s.ema_bullish %}pill-ok{% endif %}">EMA9 &gt; EMA20</span>
+                    {% if s.pdh_breakout %}<span class="tech-pill pill-ok">PDH Breakout</span>{% endif %}
+                </td>
+                <td>
+                    Buy: <strong>{{ data.currency }}{{ s.price }}</strong><br>
+                    Target: <strong style="color:#4ade80;">{{ data.currency }}{{ s.target_price }}</strong><br>
+                    SL: <span style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</span>
+                </td>
+                <td>Sup: {{ s.support }}<br>Res: {{ s.resistance }}</td>
+                <td>
+                    Qty: {{ s.qty }}<br>
+                    Fees: <span style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</span><br>
+                    Net: <span class="profit-box">+{{ data.currency }}{{ s.net_profit }}</span>
+                </td>
                 <td>{{ s.reason }}</td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
     {% else %}
-    <div class="empty-box">🛡️ No 2–3 Day Delivery stock meets the strict 75%+ profit chance right now.</div>
+    <p style="background:#1e293b; padding:12px; border-radius:6px; color:#94a3b8;">🛡️ No 2–3 Day Delivery stock meets the strict 75%+ profit threshold right now.</p>
     {% endif %}
 
-    <!-- TABLE 3: OTHER / RED AVOID LIST -->
-    <h3 style="color: #94a3b8;">🚫 3. Other Scanned Stocks (Red = &le;55% Coin-Flip — Do Not Buy)</h3>
+    <!-- TABLE 3: AVOID / RED LIST -->
+    <h3 style="color: #94a3b8;">🚫 3. Other Scanned Stocks (Red = &le;55% — Do Not Buy)</h3>
     <table>
         <thead>
             <tr>
                 <th>Decision</th>
                 <th>Stock</th>
-                <th>Win Chance</th>
+                <th>Win %</th>
                 <th>Price</th>
-                <th>RVOL</th>
-                <th>Reason to Skip / Wait</th>
+                <th>RVOL / RSI / VWAP / EMA</th>
+                <th>Reason to Skip</th>
             </tr>
         </thead>
         <tbody>
             {% for s in data.others %}
             <tr class="{% if s.is_red %}row-red{% endif %}">
                 <td>
-                    {% if s.is_red %}
-                        <span class="badge-red">NO — AVOID</span>
-                    {% else %}
-                        <span class="badge-neutral">WAIT (56–74%)</span>
-                    {% endif %}
+                    {% if s.is_red %}<span class="badge-red">NO — AVOID</span>{% else %}<span class="badge-neutral">WAIT</span>{% endif %}
                 </td>
                 <td><strong>{{ s.ticker }}</strong></td>
                 <td>{{ s.win_prob }}%</td>
                 <td>{{ data.currency }}{{ s.price }}</td>
-                <td>{{ s.rvol }}x</td>
+                <td>
+                    RVOL {{ s.rvol }}x | RSI {{ s.rsi_14 }} |
+                    {% if s.above_vwap %}Above VWAP{% else %}Below VWAP{% endif %} |
+                    {% if s.ema_bullish %}EMA9&gt;20{% else %}EMA9&lt;20{% endif %}
+                </td>
                 <td>{{ s.reason }}</td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
+    {% endif %}
 </body>
 </html>

@@ -16,33 +16,46 @@ client = genai.Client(
 class StockAnalysis(BaseModel):
     ticker: str
     trade_style: Literal["INTRADAY", "DELIVERY_SWING", "AVOID"] = Field(
-        description="INTRADAY for high RVOL same-day momentum; DELIVERY_SWING for 2-3 day uptrend + strong news; AVOID if weak/choppy."
+        description="INTRADAY (same day), DELIVERY_SWING (2-3 days buy only), or AVOID."
     )
     direction: Literal["BUY", "SHORT", "AVOID"]
-    win_probability: int = Field(description="0 to 100. Give >=75 ONLY for high-conviction setups.")
-    reason: str = Field(description="1 short plain-English sentence explaining why")
+    win_probability: int = Field(description="0 to 100. Give >=75 ONLY if technicals + market trend + news align strongly.")
+    reason: str = Field(description="1 short plain-English sentence explaining the setup (mentioning key technicals/news).")
 
 class BatchAIResponse(BaseModel):
     analyses: List[StockAnalysis]
 
-def analyze_stocks_with_gemini(candidates: List[dict]) -> dict:
+def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model_name: str = "gemini-4-argon") -> dict:
     if not candidates:
         return {}
 
     prompt = f"""
-    You are a strict Indian & US stock trading risk manager. Categorize each stock into ONE of three buckets:
-    1. 'INTRADAY' (Same day): Needs strong today's RVOL (>=1.3x) and intraday momentum/news. Can be BUY or SHORT.
-    2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, price above 5-day & 10-day SMA (uptrend), with multi-day positive news/earnings catalyst capable of a 3%-5% move.
-    3. 'AVOID': Anything with ~50% coin-flip odds, low volume, or risky hype traps.
+    You are an elite intraday & swing trading risk manager.
+    Overall Market Index Trend: {market_trend}
 
-    Strict Rule: Only give win_probability >= 75 if conviction is genuinely high. For 50/50 setups, give <= 50.
+    Each stock below already has exact Python-calculated technicals:
+    - RVOL (ideal >= 1.5x / 2x+)
+    - Price Momentum %
+    - Above VWAP (True/False)
+    - RSI 14 (50-70 is ideal bullish momentum; >75 is overbought)
+    - EMA 9 > EMA 20 (True/False)
+    - PDH Breakout (above Previous Day High) & PDL Breakdown
+    - Support / Resistance levels & ATR%
+    - Liquidity (Narrow Bid-Ask Spread check)
+    - Recent News Headlines
 
-    Candidates:
+    Rules:
+    1. 'INTRADAY' (Same day): Needs strong RVOL (>=1.5x), Above VWAP (for BUY) or Below VWAP (for SHORT), EMA 9/20 alignment, and momentum/catalyst.
+    2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, EMA 9 > EMA 20, RSI between 50-70, and positive catalyst capable of a 3.5%+ move.
+    3. 'AVOID': Anything with ~50% coin-flip odds, weak volume, or overextended traps.
+    4. STRICT RULE: Only assign win_probability >= 75 to A+ high-conviction trades. Give <= 50 to average/choppy setups.
+
+    Candidates Data:
     {candidates}
     """
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=model_name,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
