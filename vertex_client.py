@@ -1,6 +1,6 @@
 import os
 from typing import List, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from google import genai
 from google.genai import types
 
@@ -13,17 +13,44 @@ client = genai.Client(
     location=LOCATION
 )
 
+# --- PYDANTIC MODELS FOR PYTHON ---
 class StockAnalysis(BaseModel):
     ticker: str
-    trade_style: Literal["INTRADAY", "DELIVERY_SWING", "AVOID"] = Field(
-        description="INTRADAY (same day), DELIVERY_SWING (2-3 days buy only), or AVOID."
-    )
+    trade_style: Literal["INTRADAY", "DELIVERY_SWING", "AVOID"]
     direction: Literal["BUY", "SHORT", "AVOID"]
-    win_probability: int = Field(description="0 to 100. Give >=75 ONLY if technicals + market trend + news align strongly.")
-    reason: str = Field(description="1 short plain-English sentence explaining the setup (mentioning key technicals/news).")
+    win_probability: int
+    reason: str
 
 class BatchAIResponse(BaseModel):
     analyses: List[StockAnalysis]
+
+# --- FLAT GEMINI SCHEMA (No $defs / $ref error) ---
+GEMINI_RESPONSE_SCHEMA = types.Schema(
+    type="OBJECT",
+    properties={
+        "analyses": types.Schema(
+            type="ARRAY",
+            items=types.Schema(
+                type="OBJECT",
+                properties={
+                    "ticker": types.Schema(type="STRING"),
+                    "trade_style": types.Schema(
+                        type="STRING",
+                        enum=["INTRADAY", "DELIVERY_SWING", "AVOID"],
+                    ),
+                    "direction": types.Schema(
+                        type="STRING",
+                        enum=["BUY", "SHORT", "AVOID"],
+                    ),
+                    "win_probability": types.Schema(type="INTEGER"),
+                    "reason": types.Schema(type="STRING"),
+                },
+                required=["ticker", "trade_style", "direction", "win_probability", "reason"],
+            ),
+        )
+    },
+    required=["analyses"],
+)
 
 def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model_name: str = "gemini-4-argon") -> dict:
     if not candidates:
@@ -49,6 +76,7 @@ def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model
     2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, EMA 9 > EMA 20, RSI between 50-70, and positive catalyst capable of a 3.5%+ move.
     3. 'AVOID': Anything with ~50% coin-flip odds, weak volume, or overextended traps.
     4. STRICT RULE: Only assign win_probability >= 75 to A+ high-conviction trades. Give <= 50 to average/choppy setups.
+    5. Keep 'reason' to 1 short plain-English sentence explaining the setup.
 
     Candidates Data:
     {candidates}
@@ -59,7 +87,7 @@ def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=BatchAIResponse,
+            response_schema=GEMINI_RESPONSE_SCHEMA,
             temperature=0.1,
         ),
     )
