@@ -5,7 +5,7 @@ from google import genai
 from google.genai import types
 
 # Automatically picks up your Cloud Run project (imageedit-498605)
-PROJECT_ID = os.getenv("PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "imageedit-498605"
+PROJECT_ID = os.getenv("PROJECT_ID")
 LOCATION = os.getenv("GCP_LOCATION", "us-central1")
 
 client = genai.Client(
