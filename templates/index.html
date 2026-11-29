@@ -2,33 +2,36 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Groww Intraday Profit Assistant</title>
+    <title>Groww Intraday & Delivery Assistant</title>
     <style>
         body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; margin: 0; }
         .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 15px; }
         .btn { padding: 10px 18px; background: #334155; color: white; text-decoration: none; border-radius: 6px; font-weight: bold; margin-left: 8px; }
         .btn.active { background: #2563eb; }
-        .warning-banner { background: #451a03; border: 1px solid #f59e0b; color: #fde68a; padding: 10px 15px; border-radius: 6px; margin-top: 15px; font-size: 14px; }
         
+        .rules-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-top: 15px; }
+        .rule-card { background: #1e293b; border: 1px solid #334155; padding: 12px 15px; border-radius: 8px; font-size: 13px; color: #cbd5e1; }
+        .rule-card strong { color: #f8fafc; }
+
         h3 { margin-top: 28px; margin-bottom: 10px; }
-        table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; margin-bottom: 25px; }
-        th, td { padding: 13px; border-bottom: 1px solid #334155; text-align: left; }
+        table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; margin-bottom: 20px; }
+        th, td { padding: 12px; border-bottom: 1px solid #334155; text-align: left; font-size: 14px; }
         th { background: #020617; color: #94a3b8; font-size: 12px; text-transform: uppercase; }
 
-        /* Point 1: Strict Green (>=75%) vs Red (<=55% DO NOT BUY) */
         .row-green { background: rgba(22, 163, 74, 0.18); border-left: 6px solid #22c55e; }
-        .badge-green { background: #16a34a; color: white; padding: 5px 10px; border-radius: 4px; font-weight: bold; }
-        .row-red { background: rgba(220, 38, 38, 0.15); border-left: 6px solid #ef4444; }
+        .badge-green { background: #16a34a; color: white; padding: 5px 10px; border-radius: 4px; font-weight: bold; font-size: 12px; }
+        .row-red { background: rgba(220, 38, 38, 0.16); border-left: 6px solid #ef4444; }
         .badge-red { background: #dc2626; color: white; padding: 4px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }
         .badge-neutral { background: #475569; color: #e2e8f0; padding: 4px 8px; border-radius: 4px; font-size: 12px; }
-        .profit-box { color: #4ade80; font-weight: bold; font-size: 16px; }
+        .profit-box { color: #4ade80; font-weight: bold; font-size: 15px; }
+        .empty-box { background: #1e293b; padding: 14px; border-radius: 6px; color: #94a3b8; border: 1px dashed #475569; }
     </style>
 </head>
 <body>
     <div class="header">
         <div>
-            <h2 style="margin:0;">Groww Intraday Assistant ({{ market }})</h2>
-            <small style="color:#94a3b8;">Trade Capital Assumed: ₹{{ data.capital }} per stock | Includes STT, NSE, SEBI, Stamp Duty & 18% GST</small>
+            <h2 style="margin:0;">Groww Personal Stock Manager ({{ market }})</h2>
+            <small style="color:#94a3b8;">Assumed Capital per Trade: {{ data.currency }}{{ data.capital }} | Only showing Green if Profit Probability &ge; 75%</small>
         </div>
         <div>
             <a href="/?market=IN" class="btn {% if market == 'IN' %}active{% endif %}">🇮🇳 NSE India</a>
@@ -36,82 +39,123 @@
         </div>
     </div>
 
-    <div class="warning-banner">
-        ⏰ <strong>Groww Auto-Square-Off Rule:</strong> Close all open intraday positions before <strong>3:20 PM IST</strong>, otherwise Groww deducts <strong>₹50 + 18% GST (₹59)</strong> per position.
+    <!-- GROWW FEE & HOLDING RULES SUMMARY -->
+    <div class="rules-grid">
+        <div class="rule-card" style="border-left: 4px solid #38bdf8;">
+            <strong>⚡ Intraday Rules (Same Day):</strong> Brokerage 0.1% (max ₹20/order) | STT: 0.025% (Sell only) | Stamp: 0.003% (Buy).<br>
+            <span style="color:#fbbf24;">⚠️ Square off before 3:20 PM IST to avoid ₹50 + GST penalty! Leverage available.</span>
+        </div>
+        <div class="rule-card" style="border-left: 4px solid #a855f7;">
+            <strong>📦 Swing / Delivery Rules (Hold 2–3 Days):</strong> Brokerage 0.1% (max ₹20/order) | STT: 0.1% (Buy &amp; Sell) | Stamp: 0.015% (Buy).<br>
+            <span style="color:#c084fc;">✅ 100% Cash Value (Demat) — No 3:20 PM auto square-off penalty. Aiming ~3.5%+ target to beat STT.</span>
+        </div>
     </div>
 
-    <!-- SECTION 1: ONLY >= 75% WIN PROBABILITY STOCKS (GREEN) -->
-    <h3 style="color: #4ade80;">✅ 1. Best Stocks for Intraday Today (75%+ Profit Probability — Actionable)</h3>
-    {% if data.best %}
+    <!-- TABLE 1: INTRADAY TRADES (SAME DAY, >=75% PROBABILITY) -->
+    <h3 style="color: #4ade80;">⚡ 1. Best Intraday Trades Today (Same Day — 75%+ Win Chance)</h3>
+    {% if data.intraday %}
     <table>
         <thead>
             <tr>
                 <th>Action</th>
                 <th>Stock</th>
                 <th>Win Chance</th>
-                <th>Buy / Entry</th>
-                <th>Target Price</th>
+                <th>Entry</th>
+                <th>Intraday Target</th>
                 <th>Stop Loss</th>
-                <th>Qty (₹{{ data.capital }})</th>
-                <th>Groww Charges</th>
-                <th>Net Profit (After Tax)</th>
-                <th>Why Trade This?</th>
+                <th>Qty</th>
+                <th>Groww Intraday Fees</th>
+                <th>Net Profit</th>
+                <th>Why Trade Intraday?</th>
             </tr>
         </thead>
         <tbody>
-            {% for s in data.best %}
+            {% for s in data.intraday %}
             <tr class="row-green">
-                <td><span class="badge-green">{{ s.direction }} NOW</span></td>
+                <td><span class="badge-green">{{ s.direction }} INTRADAY</span></td>
                 <td><strong>{{ s.ticker }}</strong><br><small>RVOL: {{ s.rvol }}x</small></td>
                 <td><strong>{{ s.win_prob }}%</strong></td>
-                <td>₹{{ s.price }}</td>
-                <td style="color:#4ade80; font-weight:bold;">₹{{ s.target_price }}</td>
-                <td style="color:#f87171;">₹{{ s.sl_price }}</td>
-                <td>{{ s.qty }} shares</td>
-                <td style="color:#fbbf24;">-₹{{ s.total_charges }}</td>
-                <td class="profit-box">+₹{{ s.net_profit }}</td>
+                <td>{{ data.currency }}{{ s.price }}</td>
+                <td style="color:#4ade80; font-weight:bold;">{{ data.currency }}{{ s.target_price }}</td>
+                <td style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</td>
+                <td>{{ s.qty }}</td>
+                <td style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</td>
+                <td class="profit-box">+{{ data.currency }}{{ s.net_profit }}</td>
                 <td>{{ s.reason }}</td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
     {% else %}
-    <p style="background:#1e293b; padding:15px; border-radius:6px; color:#cbd5e1;">
-        🛡️ <strong>No stock currently meets the strict 75%+ profit probability threshold right now.</strong> Save your capital and check back at market open (9:15 AM IST).
-    </p>
+    <div class="empty-box">🛡️ No Intraday stock meets the strict 75%+ profit chance right now. Do not force intraday trades.</div>
     {% endif %}
 
-    <!-- SECTION 2: OTHER STOCKS (RED = <=55% CHANCE / AVOID) -->
-    <h3 style="color: #94a3b8;">🚫 2. Other Stocks — Do Not Intraday Trade Today (50% Coin-Flip or Low Volume)</h3>
+    <!-- TABLE 2: DELIVERY / SWING TRADES (2-3 DAYS, >=75% PROBABILITY) -->
+    <h3 style="color: #4ade80;">📦 2. Best Delivery / Swing Trades (Hold 2–3 Days — 75%+ Win Chance)</h3>
+    {% if data.delivery %}
     <table>
         <thead>
             <tr>
-                <th>Status</th>
+                <th>Action</th>
                 <th>Stock</th>
                 <th>Win Chance</th>
-                <th>Current Price</th>
-                <th>Volume (RVOL)</th>
-                <th>Est. Charges</th>
-                <th>Est. Net Profit</th>
+                <th>Buy Price</th>
+                <th>2–3 Day Target</th>
+                <th>Stop Loss</th>
+                <th>Qty (100% Cash)</th>
+                <th>Groww Delivery Fees</th>
+                <th>Net Profit</th>
+                <th>Why Hold 2–3 Days?</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for s in data.delivery %}
+            <tr class="row-green">
+                <td><span class="badge-green">BUY DELIVERY</span></td>
+                <td><strong>{{ s.ticker }}</strong><br><small>Uptrend: Yes</small></td>
+                <td><strong>{{ s.win_prob }}%</strong></td>
+                <td>{{ data.currency }}{{ s.price }}</td>
+                <td style="color:#4ade80; font-weight:bold;">{{ data.currency }}{{ s.target_price }}</td>
+                <td style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</td>
+                <td>{{ s.qty }}</td>
+                <td style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</td>
+                <td class="profit-box">+{{ data.currency }}{{ s.net_profit }}</td>
+                <td>{{ s.reason }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <div class="empty-box">🛡️ No 2–3 Day Delivery stock meets the strict 75%+ profit chance right now.</div>
+    {% endif %}
+
+    <!-- TABLE 3: OTHER / RED AVOID LIST -->
+    <h3 style="color: #94a3b8;">🚫 3. Other Scanned Stocks (Red = &le;55% Coin-Flip — Do Not Buy)</h3>
+    <table>
+        <thead>
+            <tr>
+                <th>Decision</th>
+                <th>Stock</th>
+                <th>Win Chance</th>
+                <th>Price</th>
+                <th>RVOL</th>
                 <th>Reason to Skip / Wait</th>
             </tr>
         </thead>
         <tbody>
             {% for s in data.others %}
-            <tr class="{% if s.signal_color == 'RED' %}row-red{% endif %}">
+            <tr class="{% if s.is_red %}row-red{% endif %}">
                 <td>
-                    {% if s.signal_color == 'RED' %}
-                        <span class="badge-red">NO — DO NOT BUY</span>
+                    {% if s.is_red %}
+                        <span class="badge-red">NO — AVOID</span>
                     {% else %}
-                        <span class="badge-neutral">WAIT / WATCH</span>
+                        <span class="badge-neutral">WAIT (56–74%)</span>
                     {% endif %}
                 </td>
                 <td><strong>{{ s.ticker }}</strong></td>
                 <td>{{ s.win_prob }}%</td>
-                <td>₹{{ s.price }}</td>
+                <td>{{ data.currency }}{{ s.price }}</td>
                 <td>{{ s.rvol }}x</td>
-                <td>₹{{ s.total_charges }}</td>
-                <td>₹{{ s.net_profit }}</td>
                 <td>{{ s.reason }}</td>
             </tr>
             {% endfor %}

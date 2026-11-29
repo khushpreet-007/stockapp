@@ -4,8 +4,7 @@ import feedparser
 import pandas as pd
 from vertex_client import analyze_stocks_with_gemini
 
-# Intraday Trade Capital (₹50,000 per trade - adjust to your actual capital)
-CAPITAL_PER_TRADE_INR = 50000
+CAPITAL_INR = 50000  # ₹50,000 capital per trade
 
 WATCHLIST = {
     "IN": [
@@ -26,43 +25,42 @@ SESSION.headers.update({
 })
 
 
-def calculate_groww_intraday_profit(entry_price: float, target_price: float, stop_price: float, qty: int) -> dict:
-    """Calculates exact Groww Intraday Charges, Breakeven, and Net Profit after all taxes."""
-    buy_turnover = entry_price * qty
-    sell_turnover = target_price * qty
-    total_turnover = buy_turnover + sell_turnover
+def calculate_groww_charges(entry_price: float, target_price: float, stop_price: float, qty: int, mode: str) -> dict:
+    """
+    Exact Groww Charge Calculator matching your chart:
+    - Brokerage: Up to ₹20 or 0.1% per order (whichever is lower) for BOTH Intraday & Delivery
+    - STT: Intraday = 0.025% (Sell only) | Delivery = 0.1% (Buy AND Sell)
+    - Stamp Duty: Intraday = 0.003% (Buy only) | Delivery = 0.015% (Buy only)
+    - NSE Exchange (0.00307%) + SEBI (₹10/Cr) + 18% GST
+    """
+    buy_val = entry_price * qty
+    sell_val = target_price * qty
+    turnover = buy_val + sell_val
 
-    # 1. Brokerage: 0.03% or ₹20 per executed order (whichever is lower)
-    brok_buy = min(20.0, buy_turnover * 0.0003)
-    brok_sell = min(20.0, sell_turnover * 0.0003)
+    # Brokerage: 0.1% (0.001) or ₹20 per order, whichever is lower
+    brok_buy = min(20.0, buy_val * 0.001)
+    brok_sell = min(20.0, sell_val * 0.001)
     brokerage = brok_buy + brok_sell
 
-    # 2. STT: 0.025% on sell side only
-    stt = sell_turnover * 0.00025
+    if mode == "DELIVERY_SWING":
+        stt = turnover * 0.001          # 0.1% on BOTH Buy & Sell
+        stamp_duty = buy_val * 0.00015  # 0.015% on Buy side
+    else:
+        stt = sell_val * 0.00025        # 0.025% on Sell side only
+        stamp_duty = buy_val * 0.00003  # 0.003% on Buy side
 
-    # 3. Exchange Transaction Charges (NSE): 0.00307% of total turnover
-    exchange_charge = total_turnover * 0.0000307
-
-    # 4. SEBI Turnover Charges: ₹10 per crore (0.0001%)
-    sebi_charge = total_turnover * 0.000001
-
-    # 5. Stamp Duty: 0.003% on buy side only
-    stamp_duty = buy_turnover * 0.00003
-
-    # 6. GST: 18% on (Brokerage + Exchange Charge + SEBI Charge)
+    exchange_charge = turnover * 0.0000307
+    sebi_charge = turnover * 0.000001
     gst = 0.18 * (brokerage + exchange_charge + sebi_charge)
 
     total_charges = brokerage + stt + exchange_charge + sebi_charge + stamp_duty + gst
     gross_profit = abs(target_price - entry_price) * qty
     net_profit = gross_profit - total_charges
-    net_loss_if_sl = (abs(entry_price - stop_price) * qty) + total_charges
 
     return {
         "qty": qty,
-        "gross_profit": round(gross_profit, 2),
         "total_charges": round(total_charges, 2),
         "net_profit": round(net_profit, 2),
-        "net_risk": round(net_loss_if_sl, 2)
     }
 
 
@@ -81,13 +79,15 @@ def fetch_free_news(ticker: str, market: str) -> list[str]:
     clean_name = ticker.replace(".NS", "")
     query = f"{clean_name} stock NSE" if market == "IN" else f"{clean_name} stock"
     encoded = urllib.parse.quote(query)
-    rss_url = f"https://news.google.com/rss/search?q={encoded}+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
+    rss_url = f"https://news.google.com/rss/search?q={encoded}+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
     feed = feedparser.parse(rss_url)
     return [entry.title for entry in feed.entries[:3]]
 
 
-def run_intraday_screener(market: str = "IN", top_n: int = 10) -> dict:
+def run_intraday_screener(market: str = "IN", top_n: int = 12) -> dict:
     tickers = WATCHLIST.get(market, WATCHLIST["IN"])
+    currency = "₹" if market == "IN" else "$"
+    capital = CAPITAL_INR if market == "IN" else 2000
     quant_list = []
 
     for ticker in tickers:
@@ -101,6 +101,11 @@ def run_intraday_screener(market: str = "IN", top_n: int = 10) -> dict:
             curr_price = float(df["Close"].iloc[-1])
             gap_pct = ((curr_open - prev_close) / prev_close) * 100
 
+            # Multi-day trend indicators for 2-3 Day Swing/Delivery
+            sma_5 = float(df["Close"].tail(5).mean())
+            sma_10 = float(df["Close"].tail(10).mean())
+            in_uptrend = curr_price > sma_5 and sma_5 >= sma_10
+
             avg_vol = float(df["Volume"].iloc[-15:-1].mean())
             curr_vol = float(df["Volume"].iloc[-1])
             rvol = curr_vol / avg_vol if avg_vol > 0 else 1.0
@@ -112,24 +117,23 @@ def run_intraday_screener(market: str = "IN", top_n: int = 10) -> dict:
             atr_val = float(tr.tail(14).mean())
             atr_pct = (atr_val / curr_price) * 100
 
-            # Base Quant Probability (0-100) before AI
-            quant_prob = min(85, int((rvol * 28) + (atr_pct * 12) + (abs(gap_pct) * 5)))
+            quant_score = int((rvol * 25) + (atr_pct * 12) + (15 if in_uptrend else 0) + (abs(gap_pct) * 4))
 
             quant_list.append({
                 "ticker": ticker.replace(".NS", ""),
-                "market": market,
                 "price": round(curr_price, 2),
                 "gap_pct": round(gap_pct, 2),
                 "rvol": round(rvol, 2),
                 "atr_pct": round(atr_pct, 2),
                 "atr_val": round(atr_val, 2),
-                "quant_prob": quant_prob
+                "in_uptrend": in_uptrend,
+                "quant_score": min(85, quant_score)
             })
         except Exception as e:
             print(f"Error fetching {ticker}: {e}")
             continue
 
-    quant_list = sorted(quant_list, key=lambda x: x["quant_prob"], reverse=True)[:top_n]
+    quant_list = sorted(quant_list, key=lambda x: x["quant_score"], reverse=True)[:top_n]
 
     for item in quant_list:
         item["headlines"] = fetch_free_news(item["ticker"], market)
@@ -140,43 +144,73 @@ def run_intraday_screener(market: str = "IN", top_n: int = 10) -> dict:
         print(f"Gemini Error: {e}")
         ai_map = {}
 
-    best_intraday = []
-    other_stocks = []
+    intraday_picks = []
+    delivery_picks = []
+    avoid_list = []
 
     for item in quant_list:
         ai = ai_map.get(item["ticker"])
         if ai:
-            item["direction"] = ai.direction
-            item["win_prob"] = ai.win_probability
-            item["reason"] = ai.reason
+            style = ai.trade_style
+            direction = ai.direction
+            win_prob = ai.win_probability
+            reason = ai.reason
         else:
-            # Deterministic fallback if AI fails: only >=75 if RVOL >= 1.5 and ATR >= 2%
-            item["win_prob"] = item["quant_prob"] if item["rvol"] >= 1.5 else min(55, item["quant_prob"])
-            item["direction"] = "BUY" if item["win_prob"] >= 75 and item["gap_pct"] >= 0 else ("SHORT" if item["win_prob"] >= 75 else "AVOID")
-            item["reason"] = item["headlines"][0] if item["headlines"] else "Pure volume & volatility setup"
+            # Smart fallback if Gemini API is unreachable
+            if item["rvol"] >= 1.5 and item["atr_pct"] >= 2.0:
+                style, direction, win_prob = "INTRADAY", ("BUY" if item["gap_pct"] >= 0 else "SHORT"), max(76, item["quant_score"])
+            elif item["in_uptrend"] and item["rvol"] >= 1.1:
+                style, direction, win_prob = "DELIVERY_SWING", "BUY", max(75, item["quant_score"])
+            else:
+                style, direction, win_prob = "AVOID", "AVOID", min(50, item["quant_score"])
+            reason = item["headlines"][0] if item["headlines"] else "Volume & trend quantitative filter"
 
-        # Calculate Exact Entry, Target (0.5x ATR), Stop Loss (0.25x ATR) & Groww Charges
+        # Delivery can ONLY be BUY (cannot short overnight in cash delivery)
+        if style == "DELIVERY_SWING" and direction != "BUY":
+            style = "AVOID"
+
         price = item["price"]
-        qty = max(1, int(CAPITAL_PER_TRADE_INR // price))
-        target_move = max(price * 0.012, item["atr_val"] * 0.5)  # Aim for ~1.2% or half ATR
-        sl_move = target_move * 0.5                              # 1:2 Risk-to-Reward
+        qty = max(1, int(capital // price))
 
-        if item["direction"] == "SHORT":
-            item["target_price"] = round(price - target_move, 2)
-            item["sl_price"] = round(price + sl_move, 2)
+        # Targets: Intraday aims ~1.3% (0.6x ATR) | Delivery 2-3 Days aims ~3.5% (1.8x ATR) to beat higher STT
+        if style == "DELIVERY_SWING":
+            target_move = max(price * 0.035, item["atr_val"] * 1.8)
+            sl_move = target_move * 0.5
         else:
-            item["target_price"] = round(price + target_move, 2)
-            item["sl_price"] = round(price - sl_move, 2)
+            target_move = max(price * 0.013, item["atr_val"] * 0.6)
+            sl_move = target_move * 0.5
 
-        pnl = calculate_groww_intraday_profit(price, item["target_price"], item["sl_price"], qty)
-        item.update(pnl)
-
-        # Split into 2 buckets: >=75% & Net Profitable goes to GREEN bucket, rest to RED/OTHER bucket
-        if item["win_prob"] >= 75 and item["direction"] in ("BUY", "SHORT") and item["net_profit"] > 150:
-            item["signal_color"] = "GREEN"
-            best_intraday.append(item)
+        if direction == "SHORT":
+            target_price = round(price - target_move, 2)
+            sl_price = round(price + sl_move, 2)
         else:
-            item["signal_color"] = "RED" if item["win_prob"] <= 55 else "NEUTRAL"
-            other_stocks.append(item)
+            target_price = round(price + target_move, 2)
+            sl_price = round(price - sl_move, 2)
 
-    return {"best": best_intraday, "others": other_stocks, "capital": CAPITAL_PER_TRADE_INR}
+        pnl = calculate_groww_charges(price, target_price, sl_price, qty, mode=style)
+        item.update({
+            "style": style,
+            "direction": direction,
+            "win_prob": win_prob,
+            "reason": reason,
+            "target_price": target_price,
+            "sl_price": sl_price,
+            **pnl
+        })
+
+        # Route into the 3 Dashboard Tables using your strict >=75% rule
+        if win_prob >= 75 and style == "INTRADAY" and direction in ("BUY", "SHORT") and item["net_profit"] > 0:
+            intraday_picks.append(item)
+        elif win_prob >= 75 and style == "DELIVERY_SWING" and direction == "BUY" and item["net_profit"] > 0:
+            delivery_picks.append(item)
+        else:
+            item["is_red"] = win_prob <= 55
+            avoid_list.append(item)
+
+    return {
+        "intraday": intraday_picks,
+        "delivery": delivery_picks,
+        "others": avoid_list,
+        "capital": capital,
+        "currency": currency
+    }

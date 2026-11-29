@@ -4,8 +4,7 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
-# Automatically picks up your Cloud Run project (imageedit-498605)
-PROJECT_ID = os.getenv("PROJECT_ID")
+PROJECT_ID = os.getenv("PROJECT_ID") 
 LOCATION = os.getenv("GCP_LOCATION", "us-central1")
 
 client = genai.Client(
@@ -16,9 +15,12 @@ client = genai.Client(
 
 class StockAnalysis(BaseModel):
     ticker: str
+    trade_style: Literal["INTRADAY", "DELIVERY_SWING", "AVOID"] = Field(
+        description="INTRADAY for high RVOL same-day momentum; DELIVERY_SWING for 2-3 day uptrend + strong news; AVOID if weak/choppy."
+    )
     direction: Literal["BUY", "SHORT", "AVOID"]
-    win_probability: int = Field(description="Win probability from 0 to 100. Give >=75 ONLY for A+ setups with strong RVOL > 1.3 and clear catalyst.")
-    reason: str = Field(description="1 simple sentence in plain English explaining why to buy or avoid")
+    win_probability: int = Field(description="0 to 100. Give >=75 ONLY for high-conviction setups.")
+    reason: str = Field(description="1 short plain-English sentence explaining why")
 
 class BatchAIResponse(BaseModel):
     analyses: List[StockAnalysis]
@@ -28,9 +30,12 @@ def analyze_stocks_with_gemini(candidates: List[dict]) -> dict:
         return {}
 
     prompt = f"""
-    You are a strict intraday risk manager. We only want 1 to 3 trades today that have a >= 75% probability of profit.
-    If a stock has weak volume (RVOL < 1.2), conflicting news, or ~50% coin-flip odds, set direction='AVOID' and win_probability <= 50.
-    Only give win_probability >= 75 if RVOL is strong AND news/momentum clearly supports a move.
+    You are a strict Indian & US stock trading risk manager. Categorize each stock into ONE of three buckets:
+    1. 'INTRADAY' (Same day): Needs strong today's RVOL (>=1.3x) and intraday momentum/news. Can be BUY or SHORT.
+    2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, price above 5-day & 10-day SMA (uptrend), with multi-day positive news/earnings catalyst capable of a 3%-5% move.
+    3. 'AVOID': Anything with ~50% coin-flip odds, low volume, or risky hype traps.
+
+    Strict Rule: Only give win_probability >= 75 if conviction is genuinely high. For 50/50 setups, give <= 50.
 
     Candidates:
     {candidates}
