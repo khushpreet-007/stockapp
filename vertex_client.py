@@ -1,4 +1,5 @@
 import os
+import json
 from typing import List, Literal
 from pydantic import BaseModel
 from google import genai
@@ -13,44 +14,12 @@ client = genai.Client(
     location=LOCATION
 )
 
-# --- PYDANTIC MODELS FOR PYTHON ---
 class StockAnalysis(BaseModel):
     ticker: str
     trade_style: Literal["INTRADAY", "DELIVERY_SWING", "AVOID"]
     direction: Literal["BUY", "SHORT", "AVOID"]
     win_probability: int
     reason: str
-
-class BatchAIResponse(BaseModel):
-    analyses: List[StockAnalysis]
-
-# --- FLAT GEMINI SCHEMA (No $defs / $ref error) ---
-GEMINI_RESPONSE_SCHEMA = types.Schema(
-    type="OBJECT",
-    properties={
-        "analyses": types.Schema(
-            type="ARRAY",
-            items=types.Schema(
-                type="OBJECT",
-                properties={
-                    "ticker": types.Schema(type="STRING"),
-                    "trade_style": types.Schema(
-                        type="STRING",
-                        enum=["INTRADAY", "DELIVERY_SWING", "AVOID"],
-                    ),
-                    "direction": types.Schema(
-                        type="STRING",
-                        enum=["BUY", "SHORT", "AVOID"],
-                    ),
-                    "win_probability": types.Schema(type="INTEGER"),
-                    "reason": types.Schema(type="STRING"),
-                },
-                required=["ticker", "trade_style", "direction", "win_probability", "reason"],
-            ),
-        )
-    },
-    required=["analyses"],
-)
 
 def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model_name: str = "gemini-4-argon") -> dict:
     if not candidates:
@@ -78,8 +47,21 @@ def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model
     4. STRICT RULE: Only assign win_probability >= 75 to A+ high-conviction trades. Give <= 50 to average/choppy setups.
     5. Keep 'reason' to 1 short plain-English sentence explaining the setup.
 
+    Return ONLY valid JSON matching this exact structure:
+    {{
+      "analyses": [
+        {{
+          "ticker": "RELIANCE",
+          "trade_style": "INTRADAY",
+          "direction": "BUY",
+          "win_probability": 78,
+          "reason": "Strong 2.1x RVOL breakout above VWAP and PDH with bullish Nifty trend."
+        }}
+      ]
+    }}
+
     Candidates Data:
-    {candidates}
+    {json.dumps(candidates)}
     """
 
     response = client.models.generate_content(
@@ -87,10 +69,22 @@ def analyze_stocks_with_gemini(candidates: List[dict], market_trend: dict, model
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=GEMINI_RESPONSE_SCHEMA,
             temperature=0.1,
         ),
     )
 
-    parsed = BatchAIResponse.model_validate_json(response.text)
-    return {item.ticker: item for item in parsed.analyses}
+    raw_data = json.loads(response.text)
+    items = raw_data.get("analyses", raw_data) if isinstance(raw_data, dict) else raw_data
+
+    result = {}
+    for item in items:
+        parsed = StockAnalysis(
+            ticker=str(item.get("ticker", "")).replace(".NS", ""),
+            trade_style=item.get("trade_style", "AVOID") if item.get("trade_style") in ("INTRADAY", "DELIVERY_SWING", "AVOID") else "AVOID",
+            direction=item.get("direction", "AVOID") if item.get("direction") in ("BUY", "SHORT", "AVOID") else "AVOID",
+            win_probability=int(item.get("win_probability", 50)),
+            reason=str(item.get("reason", "Technical & news evaluation"))
+        )
+        result[parsed.ticker] = parsed
+
+    return result

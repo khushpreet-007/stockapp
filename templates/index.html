@@ -12,11 +12,11 @@
         .control-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; background: #1e293b; padding: 16px; border-radius: 10px; border: 1px solid #334155; gap: 14px; }
         .form-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
         .field-group { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #94a3b8; }
-        select, button { padding: 11px 14px; border-radius: 8px; font-size: 14px; font-weight: bold; border: 1px solid #475569; }
+        select, button.scan-btn { padding: 11px 14px; border-radius: 8px; font-size: 14px; font-weight: bold; border: 1px solid #475569; }
         select { background: #0f172a; color: #f8fafc; }
-        button { background: #2563eb; color: white; border: none; cursor: pointer; align-self: flex-end; }
-        button:hover { background: #1d4ed8; }
-        button:disabled { background: #475569; cursor: wait; }
+        button.scan-btn { background: #2563eb; color: white; border: none; cursor: pointer; align-self: flex-end; }
+        button.scan-btn:hover { background: #1d4ed8; }
+        button.scan-btn:disabled { background: #475569; cursor: wait; }
 
         /* Market & Fee Rules Grid */
         .rules-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
@@ -39,20 +39,27 @@
         .tech-pill { display: inline-block; background: #0f172a; border: 1px solid #334155; padding: 3px 7px; border-radius: 4px; font-size: 11px; margin: 2px 2px 2px 0; color: #cbd5e1; }
         .pill-ok { border-color: #22c55e; color: #86efac; }
         .profit-box { color: #4ade80; font-weight: bold; font-size: 15px; }
+        .loss-box { color: #f87171; font-weight: bold; font-size: 15px; }
         .idle-box { text-align: center; padding: 45px 18px; background: #1e293b; border-radius: 10px; margin-top: 20px; border: 1px dashed #475569; }
         .error-banner { background: #7f1d1d; color: #fecaca; padding: 10px 14px; border-radius: 6px; margin-top: 14px; font-size: 13px; word-break: break-word; }
 
-        /* MOBILE RESPONSIVE STYLES (Phones & Small Screens) */
+        /* Interactive Quantity Stepper (- / Qty / +) */
+        .qty-control { display: inline-flex; align-items: center; gap: 4px; background: #0f172a; padding: 4px; border-radius: 6px; border: 1px solid #475569; margin-bottom: 6px; }
+        .qty-btn { background: #334155; color: #f8fafc; border: none; width: 28px; height: 28px; border-radius: 4px; font-weight: bold; font-size: 16px; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+        .qty-btn:hover { background: #2563eb; }
+        .qty-input { width: 54px; text-align: center; background: transparent; color: #f8fafc; border: none; font-weight: bold; font-size: 14px; }
+        .qty-input:focus { outline: none; }
+
+        /* MOBILE RESPONSIVE STYLES */
         @media (max-width: 768px) {
             body { padding: 10px; }
             .control-bar { flex-direction: column; align-items: stretch; }
             .form-controls { flex-direction: column; align-items: stretch; width: 100%; }
-            .field-group, select, button { width: 100%; font-size: 15px; }
+            .field-group, select, button.scan-btn { width: 100%; font-size: 15px; }
             .rules-grid { grid-template-columns: 1fr; }
 
-            /* Convert Tables into Native-Looking Mobile Cards */
             table, thead, tbody, th, td, tr { display: block; width: 100%; }
-            thead { display: none; } /* Hide table headers on mobile */
+            thead { display: none; }
             tr { margin-bottom: 14px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; overflow: hidden; }
             td { display: flex; justify-content: space-between; align-items: flex-start; padding: 10px 12px; border-bottom: 1px solid rgba(51, 65, 85, 0.5); text-align: right; gap: 10px; }
             td:last-child { border-bottom: none; flex-direction: column; text-align: left; }
@@ -84,7 +91,7 @@
                     {% endfor %}
                 </select>
             </div>
-            <button type="submit" id="scanBtn">🚀 Run Stock Scanner</button>
+            <button type="submit" id="scanBtn" class="scan-btn">🚀 Run Stock Scanner</button>
         </div>
     </form>
 
@@ -122,7 +129,7 @@
     </div>
 
     <!-- TABLE 1: INTRADAY >= 75% -->
-    <h3 style="color: #4ade80;">⚡ 1. Best Intraday Trades Today (75%+ Profit Chance)</h3>
+    <h3 style="color: #4ade80;">⚡ 1. Best Intraday Trades Today (75%+ Profit Chance — Adjust Qty with +/-)</h3>
     {% if data.intraday %}
     <table>
         <thead>
@@ -132,13 +139,18 @@
                 <th>Key Technicals</th>
                 <th>Entry / Target / SL</th>
                 <th>S / R Zones</th>
-                <th>Fees &amp; Net Profit ({{ data.currency }}{{ data.capital }})</th>
+                <th>Adjust Qty &amp; Net Profit</th>
                 <th>Why Trade?</th>
             </tr>
         </thead>
         <tbody>
             {% for s in data.intraday %}
-            <tr class="row-green">
+            <tr class="row-green trade-row"
+                data-price="{{ s.price }}"
+                data-target="{{ s.target_price }}"
+                data-sl="{{ s.sl_price }}"
+                data-mode="INTRADAY"
+                data-currency="{{ data.currency }}">
                 <td data-label="Signal">
                     <div><span class="badge-green">{{ s.direction }} INTRADAY</span> <strong>{{ s.win_prob }}% Win</strong></div>
                 </td>
@@ -156,18 +168,24 @@
                 </td>
                 <td data-label="Levels">
                     <div>
-                        Entry: <strong>{{ data.currency }}{{ s.price }}</strong> |
-                        Target: <strong style="color:#4ade80;">{{ data.currency }}{{ s.target_price }}</strong> |
+                        Entry: <strong>{{ data.currency }}{{ s.price }}</strong><br>
+                        Target: <strong style="color:#4ade80;">{{ data.currency }}{{ s.target_price }}</strong><br>
                         SL: <span style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</span>
                     </div>
                 </td>
                 <td data-label="Support / Res">
-                    <div>S: {{ s.support }} / R: {{ s.resistance }} <small>(PDH: {{ s.pdh }})</small></div>
+                    <div>S: {{ s.support }} / R: {{ s.resistance }}<br><small>PDH: {{ s.pdh }} / PDL: {{ s.pdl }}</small></div>
                 </td>
-                <td data-label="Net Profit">
+                <td data-label="Qty & Profit">
                     <div>
-                        Qty: {{ s.qty }} | Fees: <span style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</span> |
-                        <span class="profit-box">+{{ data.currency }}{{ s.net_profit }}</span>
+                        <div class="qty-control">
+                            <button type="button" class="qty-btn" onclick="changeQty(this, -1)">−</button>
+                            <input type="number" class="qty-input" value="{{ s.qty }}" min="1" oninput="recalcRow(this)">
+                            <button type="button" class="qty-btn" onclick="changeQty(this, 1)">+</button>
+                        </div><br>
+                        Cap: <strong class="cap-val">{{ data.currency }}{{ (s.price * s.qty)|round(2) }}</strong><br>
+                        Fees: <span style="color:#fbbf24;" class="fee-val">-{{ data.currency }}{{ s.total_charges }}</span><br>
+                        Net: <span class="profit-box net-val">+{{ data.currency }}{{ s.net_profit }}</span>
                     </div>
                 </td>
                 <td data-label="Reason">{{ s.reason }}</td>
@@ -180,7 +198,7 @@
     {% endif %}
 
     <!-- TABLE 2: DELIVERY 2-3 DAYS >= 75% -->
-    <h3 style="color: #4ade80;">📦 2. Best Delivery / Swing Trades — Hold 2–3 Days (75%+ Profit Chance)</h3>
+    <h3 style="color: #4ade80;">📦 2. Best Delivery / Swing Trades — Hold 2–3 Days (75%+ Profit Chance — Adjust Qty with +/-)</h3>
     {% if data.delivery %}
     <table>
         <thead>
@@ -190,13 +208,18 @@
                 <th>Key Technicals</th>
                 <th>Buy / Target / SL</th>
                 <th>S / R Zones</th>
-                <th>Fees &amp; Net Profit ({{ data.currency }}{{ data.capital }})</th>
+                <th>Adjust Qty &amp; Net Profit</th>
                 <th>Why Hold 2–3 Days?</th>
             </tr>
         </thead>
         <tbody>
             {% for s in data.delivery %}
-            <tr class="row-green">
+            <tr class="row-green trade-row"
+                data-price="{{ s.price }}"
+                data-target="{{ s.target_price }}"
+                data-sl="{{ s.sl_price }}"
+                data-mode="DELIVERY_SWING"
+                data-currency="{{ data.currency }}">
                 <td data-label="Signal">
                     <div><span class="badge-green">BUY DELIVERY</span> <strong>{{ s.win_prob }}% Win</strong></div>
                 </td>
@@ -213,18 +236,24 @@
                 </td>
                 <td data-label="Levels">
                     <div>
-                        Buy: <strong>{{ data.currency }}{{ s.price }}</strong> |
-                        Target: <strong style="color:#4ade80;">{{ data.currency }}{{ s.target_price }}</strong> |
+                        Buy: <strong>{{ data.currency }}{{ s.price }}</strong><br>
+                        Target: <strong style="color:#4ade80;">{{ data.currency }}{{ s.target_price }}</strong><br>
                         SL: <span style="color:#f87171;">{{ data.currency }}{{ s.sl_price }}</span>
                     </div>
                 </td>
                 <td data-label="Support / Res">
                     <div>S: {{ s.support }} / R: {{ s.resistance }}</div>
                 </td>
-                <td data-label="Net Profit">
+                <td data-label="Qty & Profit">
                     <div>
-                        Qty: {{ s.qty }} | Fees: <span style="color:#fbbf24;">-{{ data.currency }}{{ s.total_charges }}</span> |
-                        <span class="profit-box">+{{ data.currency }}{{ s.net_profit }}</span>
+                        <div class="qty-control">
+                            <button type="button" class="qty-btn" onclick="changeQty(this, -1)">−</button>
+                            <input type="number" class="qty-input" value="{{ s.qty }}" min="1" oninput="recalcRow(this)">
+                            <button type="button" class="qty-btn" onclick="changeQty(this, 1)">+</button>
+                        </div><br>
+                        Cap: <strong class="cap-val">{{ data.currency }}{{ (s.price * s.qty)|round(2) }}</strong><br>
+                        Fees: <span style="color:#fbbf24;" class="fee-val">-{{ data.currency }}{{ s.total_charges }}</span><br>
+                        Net: <span class="profit-box net-val">+{{ data.currency }}{{ s.net_profit }}</span>
                     </div>
                 </td>
                 <td data-label="Reason">{{ s.reason }}</td>
@@ -271,5 +300,63 @@
         </tbody>
     </table>
     {% endif %}
+
+    <!-- INSTANT GROWW FEE & QUANTITY CALCULATOR (EXACT PYTHON FORMULA) -->
+    <script>
+        function changeQty(btn, delta) {
+            const input = btn.parentElement.querySelector('.qty-input');
+            let current = parseInt(input.value) || 1;
+            let next = Math.max(1, current + delta);
+            input.value = next;
+            recalcRow(input);
+        }
+
+        function recalcRow(input) {
+            const row = input.closest('.trade-row');
+            const qty = Math.max(1, parseInt(input.value) || 1);
+            const entryPrice = parseFloat(row.dataset.price);
+            const targetPrice = parseFloat(row.dataset.target);
+            const mode = row.dataset.mode;
+            const currency = row.dataset.currency;
+
+            const buyVal = entryPrice * qty;
+            const sellVal = targetPrice * qty;
+            const turnover = buyVal + sellVal;
+
+            // 1. Brokerage: Up to 20 or 0.1% per order (whichever is lower)
+            const brokBuy = Math.min(20.0, buyVal * 0.001);
+            const brokSell = Math.min(20.0, sellVal * 0.001);
+            const brokerage = brokBuy + brokSell;
+
+            // 2. STT & Stamp Duty based on Intraday vs Delivery (2-3 Days)
+            let stt = 0;
+            let stampDuty = 0;
+            if (mode === "DELIVERY_SWING") {
+                stt = turnover * 0.001;         // 0.1% on Buy & Sell
+                stampDuty = buyVal * 0.00015;   // 0.015% on Buy
+            } else {
+                stt = sellVal * 0.00025;        // 0.025% on Sell only
+                stampDuty = buyVal * 0.00003;   // 0.003% on Buy
+            }
+
+            // 3. Exchange (0.00307%) + SEBI (0.0001%) + 18% GST
+            const exchangeCharge = turnover * 0.0000307;
+            const sebiCharge = turnover * 0.000001;
+            const gst = 0.18 * (brokerage + exchangeCharge + sebiCharge);
+
+            const totalCharges = brokerage + stt + exchangeCharge + sebiCharge + stampDuty + gst;
+            const grossProfit = Math.abs(targetPrice - entryPrice) * qty;
+            const netProfit = grossProfit - totalCharges;
+
+            // Update DOM Elements
+            row.querySelector('.cap-val').innerText = currency + buyVal.toFixed(2);
+            row.querySelector('.fee-val').innerText = '-' + currency + totalCharges.toFixed(2);
+
+            const netEl = row.querySelector('.net-val');
+            const sign = netProfit >= 0 ? '+' : '';
+            netEl.innerText = sign + currency + netProfit.toFixed(2);
+            netEl.className = (netProfit > 0 ? 'profit-box' : 'loss-box') + ' net-val';
+        }
+    </script>
 </body>
 </html>
