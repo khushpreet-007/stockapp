@@ -7,8 +7,8 @@ app = Flask(__name__, template_folder="templates")
 @app.route("/")
 def dashboard():
     market = request.args.get("market", "IN").upper()
-    stocks = run_intraday_screener(market=market, top_n=8)
-    return render_template("index.html", stocks=stocks, market=market)
+    result = run_intraday_screener(market=market, top_n=10)
+    return render_template("index.html", data=result, market=market)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
