@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 
-PROJECT_ID = os.getenv("PROJECT_ID", "your-gcp-project-id")
+PROJECT_ID = os.getenv("PROJECT_ID")
 LOCATION = os.getenv("GCP_LOCATION", "us-central1")
 
 client = genai.Client(
