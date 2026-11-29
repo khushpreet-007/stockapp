@@ -18,6 +18,18 @@
         button.scan-btn:hover { background: #1d4ed8; }
         button.scan-btn:disabled { background: #475569; cursor: wait; }
 
+        /* Emergency Trade Advisor Chat Box */
+        .chat-box { background: #1e293b; border: 1px solid #3b82f6; border-radius: 10px; padding: 14px; margin-top: 14px; }
+        .chat-row { display: flex; gap: 8px; margin-top: 8px; }
+        .chat-input { flex: 1; padding: 11px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
+        .chat-btn { background: #dc2626; color: white; border: none; padding: 11px 16px; border-radius: 8px; font-weight: bold; cursor: pointer; white-space: nowrap; }
+        .chat-btn:hover { background: #b91c1c; }
+        .chat-reply { margin-top: 10px; padding: 12px; background: #0f172a; border-left: 4px solid #3b82f6; border-radius: 6px; font-size: 13px; white-space: pre-wrap; display: none; }
+
+        /* Notices */
+        .switch-banner { background: #451a03; border: 1px solid #f59e0b; color: #fde68a; padding: 10px 14px; border-radius: 6px; margin-top: 14px; font-size: 13px; }
+        .error-banner { background: #7f1d1d; color: #fecaca; padding: 10px 14px; border-radius: 6px; margin-top: 14px; font-size: 13px; }
+
         /* Market & Fee Rules Grid */
         .rules-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
         .rule-card { background: #1e293b; border: 1px solid #334155; padding: 12px; border-radius: 8px; font-size: 13px; color: #cbd5e1; }
@@ -29,7 +41,6 @@
         th, td { padding: 12px; border-bottom: 1px solid #334155; text-align: left; font-size: 13px; vertical-align: top; }
         th { background: #020617; color: #94a3b8; font-size: 11px; text-transform: uppercase; }
 
-        /* Green >=75% vs Red <=55% */
         .row-green { background: rgba(22, 163, 74, 0.18); border-left: 6px solid #22c55e; }
         .badge-green { background: #16a34a; color: white; padding: 5px 9px; border-radius: 4px; font-weight: bold; font-size: 11px; display: inline-block; }
         .row-red { background: rgba(220, 38, 38, 0.16); border-left: 6px solid #ef4444; }
@@ -41,14 +52,12 @@
         .profit-box { color: #4ade80; font-weight: bold; font-size: 15px; }
         .loss-box { color: #f87171; font-weight: bold; font-size: 15px; }
         .idle-box { text-align: center; padding: 45px 18px; background: #1e293b; border-radius: 10px; margin-top: 20px; border: 1px dashed #475569; }
-        .error-banner { background: #7f1d1d; color: #fecaca; padding: 10px 14px; border-radius: 6px; margin-top: 14px; font-size: 13px; word-break: break-word; }
 
-        /* Interactive Quantity Stepper (- / Qty / +) */
+        /* Interactive Quantity Stepper */
         .qty-control { display: inline-flex; align-items: center; gap: 4px; background: #0f172a; padding: 4px; border-radius: 6px; border: 1px solid #475569; margin-bottom: 6px; }
         .qty-btn { background: #334155; color: #f8fafc; border: none; width: 28px; height: 28px; border-radius: 4px; font-weight: bold; font-size: 16px; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
         .qty-btn:hover { background: #2563eb; }
         .qty-input { width: 54px; text-align: center; background: transparent; color: #f8fafc; border: none; font-weight: bold; font-size: 14px; }
-        .qty-input:focus { outline: none; }
 
         /* MOBILE RESPONSIVE STYLES */
         @media (max-width: 768px) {
@@ -56,6 +65,8 @@
             .control-bar { flex-direction: column; align-items: stretch; }
             .form-controls { flex-direction: column; align-items: stretch; width: 100%; }
             .field-group, select, button.scan-btn { width: 100%; font-size: 15px; }
+            .chat-row { flex-direction: column; }
+            .chat-btn { width: 100%; }
             .rules-grid { grid-template-columns: 1fr; }
 
             table, thead, tbody, th, td, tr { display: block; width: 100%; }
@@ -69,23 +80,23 @@
     </style>
 </head>
 <body>
-    <!-- CONTROL BAR: SELECT MARKET + GEMINI 4 MODEL + SUBMIT -->
+    <!-- CONTROL BAR -->
     <form method="POST" action="/" class="control-bar" onsubmit="document.getElementById('scanBtn').disabled=true; document.getElementById('scanBtn').innerText='⏳ Scanning 12 Params + AI...';">
         <div>
             <h2 style="margin:0; font-size: 20px;">Groww Stock Command Center</h2>
-            <small style="color:#94a3b8;">Zero credits consumed until you tap Run</small>
+            <small style="color:#94a3b8;">Personal Edition | Zero credits spent until you tap Run</small>
         </div>
         <div class="form-controls">
             <div class="field-group">
                 <span>Market</span>
-                <select name="market">
+                <select name="market" id="marketSelect">
                     <option value="IN" {% if market == 'IN' %}selected{% endif %}>🇮🇳 NSE India</option>
                     <option value="US" {% if market == 'US' %}selected{% endif %}>🇺🇸 US Tech</option>
                 </select>
             </div>
             <div class="field-group">
-                <span>Gemini Model</span>
-                <select name="model_name">
+                <span>Gemini 4 Model</span>
+                <select name="model_name" id="modelSelect">
                     {% for value, label in models %}
                     <option value="{{ value }}" {% if selected_model == value %}selected{% endif %}>{{ label }}</option>
                     {% endfor %}
@@ -95,17 +106,35 @@
         </div>
     </form>
 
+    <!-- EMERGENCY LIVE TRADE ADVISOR CHAT BAR -->
+    <div class="chat-box">
+        <strong>🚨 Emergency Live Trade Advisor (Hold or Sell?)</strong>
+        <small style="color:#94a3b8; display:block;">Mention any stock ticker (e.g., "I bought HAL at 5074 and it is dipping to 5045, should I hold or sell?") — pulls live VWAP/Support &amp; asks your selected model.</small>
+        <div class="chat-row">
+            <input type="text" id="chatQuestion" class="chat-input" placeholder="e.g. I bought RELIANCE at 1290 for intraday, now dipping to 1282. Hold or exit?">
+            <button type="button" id="chatBtn" class="chat-btn" onclick="askEmergencyAdvisor()">Ask Model Now</button>
+        </div>
+        <div id="chatReply" class="chat-reply"></div>
+    </div>
+
     {% if not data %}
     <div class="idle-box">
         <h2 style="margin-top:0;">Ready to Scan</h2>
         <p style="color:#94a3b8;">Select your <strong>Market</strong> and <strong>Gemini 4 Model</strong> above, then tap <strong>🚀 Run Stock Scanner</strong>.</p>
-        <p style="color:#64748b; font-size:13px;">Calculates RVOL, VWAP, RSI(14), EMA 9/20, PDH/PDL Breakout, Support/Resistance, ATR(14), Spread Liquidity, Market Index Trend &amp; News.</p>
     </div>
     {% else %}
 
+    <!-- MODEL SWITCH NOTICE (When requested model fails and switches to gemini-4-hydrogen) -->
+    {% if data.switch_notice %}
+    <div class="switch-banner">
+        🔄 <strong>Model Switch Notice:</strong> {{ data.switch_notice }}
+    </div>
+    {% endif %}
+
+    <!-- CLEAN ERROR NOTICE (No Project IDs or URLs leaked) -->
     {% if data.ai_error %}
     <div class="error-banner">
-        ⚠️ <strong>Gemini Model Notice ({{ data.model_used }}):</strong> {{ data.ai_error }} — Showing pure 12-parameter Python quantitative fallback results.
+        ⚠️ <strong>Model Status:</strong> {{ data.ai_error }} Showing 12-parameter Python quantitative results below.
     </div>
     {% endif %}
 
@@ -116,7 +145,7 @@
             <span class="{% if data.market_trend.trend == 'BULLISH' %}bullish{% else %}bearish{% endif %}">
                 {{ data.market_trend.trend }} ({{ data.market_trend.change_pct }}%)
             </span> | {{ data.market_trend.level }}<br>
-            <small>Model: <strong>{{ data.model_used }}</strong></small>
+            <small>Active Model: <strong>{{ data.model_used }}</strong></small>
         </div>
         <div class="rule-card" style="border-left: 4px solid #38bdf8;">
             <strong>⚡ Intraday (Same Day):</strong> STT 0.025% (Sell) | Stamp 0.003% | Brok max ₹20.<br>
@@ -301,8 +330,47 @@
     </table>
     {% endif %}
 
-    <!-- INSTANT GROWW FEE & QUANTITY CALCULATOR (EXACT PYTHON FORMULA) -->
+    <!-- SCRIPTS: QTY CALCULATOR + EMERGENCY CHAT -->
     <script>
+        async function askEmergencyAdvisor() {
+            const qInput = document.getElementById('chatQuestion');
+            const replyBox = document.getElementById('chatReply');
+            const btn = document.getElementById('chatBtn');
+            const market = document.getElementById('marketSelect').value;
+            const modelName = document.getElementById('modelSelect').value;
+
+            const question = qInput.value.trim();
+            if (!question) return;
+
+            btn.disabled = true;
+            btn.innerText = '⏳ Checking Live Technicals...';
+            replyBox.style.display = 'block';
+            replyBox.innerText = 'Fetching live VWAP, Support/Resistance & consulting ' + modelName + '...';
+
+            try {
+                const res = await fetch('/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ question: question, market: market, model_name: modelName })
+                });
+                const data = await res.json();
+                let header = '';
+                if (data.notice) {
+                    header = '🔄 ' + data.notice + '\n\n';
+                }
+                if (data.error) {
+                    replyBox.innerText = '⚠️ ' + data.error;
+                } else {
+                    replyBox.innerText = header + '🤖 [' + data.model_used + ']:\n' + data.answer;
+                }
+            } catch (e) {
+                replyBox.innerText = '⚠️ Unable to reach server right now.';
+            } finally {
+                btn.disabled = false;
+                btn.innerText = 'Ask Model Now';
+            }
+        }
+
         function changeQty(btn, delta) {
             const input = btn.parentElement.querySelector('.qty-input');
             let current = parseInt(input.value) || 1;
@@ -323,23 +391,20 @@
             const sellVal = targetPrice * qty;
             const turnover = buyVal + sellVal;
 
-            // 1. Brokerage: Up to 20 or 0.1% per order (whichever is lower)
             const brokBuy = Math.min(20.0, buyVal * 0.001);
             const brokSell = Math.min(20.0, sellVal * 0.001);
             const brokerage = brokBuy + brokSell;
 
-            // 2. STT & Stamp Duty based on Intraday vs Delivery (2-3 Days)
             let stt = 0;
             let stampDuty = 0;
             if (mode === "DELIVERY_SWING") {
-                stt = turnover * 0.001;         // 0.1% on Buy & Sell
-                stampDuty = buyVal * 0.00015;   // 0.015% on Buy
+                stt = turnover * 0.001;
+                stampDuty = buyVal * 0.00015;
             } else {
-                stt = sellVal * 0.00025;        // 0.025% on Sell only
-                stampDuty = buyVal * 0.00003;   // 0.003% on Buy
+                stt = sellVal * 0.00025;
+                stampDuty = buyVal * 0.00003;
             }
 
-            // 3. Exchange (0.00307%) + SEBI (0.0001%) + 18% GST
             const exchangeCharge = turnover * 0.0000307;
             const sebiCharge = turnover * 0.000001;
             const gst = 0.18 * (brokerage + exchangeCharge + sebiCharge);
@@ -348,7 +413,6 @@
             const grossProfit = Math.abs(targetPrice - entryPrice) * qty;
             const netProfit = grossProfit - totalCharges;
 
-            // Update DOM Elements
             row.querySelector('.cap-val').innerText = currency + buyVal.toFixed(2);
             row.querySelector('.fee-val').innerText = '-' + currency + totalCharges.toFixed(2);
 

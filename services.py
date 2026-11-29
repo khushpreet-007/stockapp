@@ -2,7 +2,7 @@ import urllib.parse
 import requests
 import feedparser
 import pandas as pd
-from vertex_client import analyze_stocks_with_gemini
+from vertex_client import analyze_stocks_with_gemini, ask_emergency_trade_advisor
 
 CAPITAL_INR = 50000
 
@@ -35,11 +35,11 @@ def calculate_groww_charges(entry_price: float, target_price: float, qty: int, m
     brokerage = brok_buy + brok_sell
 
     if mode == "DELIVERY_SWING":
-        stt = turnover * 0.001          # 0.1% Buy & Sell
-        stamp_duty = buy_val * 0.00015  # 0.015% Buy
+        stt = turnover * 0.001
+        stamp_duty = buy_val * 0.00015
     else:
-        stt = sell_val * 0.00025        # 0.025% Sell only
-        stamp_duty = buy_val * 0.00003  # 0.003% Buy
+        stt = sell_val * 0.00025
+        stamp_duty = buy_val * 0.00003
 
     exchange_charge = turnover * 0.0000307
     sebi_charge = turnover * 0.000001
@@ -66,7 +66,6 @@ def fetch_ohlcv_direct(ticker: str) -> pd.DataFrame:
 
 
 def fetch_market_trend(market: str) -> dict:
-    """Checks broad Market Index Trend: Nifty 50 (^NSEI) or Nasdaq (^IXIC)."""
     idx_ticker = "^NSEI" if market == "IN" else "^IXIC"
     idx_name = "NIFTY 50" if market == "IN" else "NASDAQ"
     try:
@@ -101,124 +100,113 @@ def compute_rsi_14(series: pd.Series) -> float:
     return round(100 - (100 / (1 + rs)), 1)
 
 
+def compute_single_stock_metrics(ticker: str, market: str) -> dict | None:
+    df = fetch_ohlcv_direct(ticker)
+    if len(df) < 22:
+        return None
+
+    curr_open = float(df["Open"].iloc[-1])
+    curr_price = float(df["Close"].iloc[-1])
+    pdh = float(df["High"].iloc[-2])
+    pdl = float(df["Low"].iloc[-2])
+    pdh_breakout = curr_price > pdh
+    pdl_breakdown = curr_price < pdl
+    momentum_pct = ((curr_price - curr_open) / curr_open) * 100
+
+    avg_vol = float(df["Volume"].iloc[-15:-1].mean())
+    curr_vol = float(df["Volume"].iloc[-1])
+    rvol = curr_vol / avg_vol if avg_vol > 0 else 1.0
+
+    typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
+    vol_5d = df["Volume"].tail(5).sum()
+    vwap = float((typical_price * df["Volume"]).tail(5).sum() / vol_5d) if vol_5d > 0 else curr_price
+    above_vwap = curr_price > vwap
+
+    rsi_14 = compute_rsi_14(df["Close"])
+    ema_9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
+    ema_20 = float(df["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
+    ema_bullish = ema_9 > ema_20
+
+    support = float(df["Low"].iloc[-11:-1].min())
+    resistance = float(df["High"].iloc[-11:-1].max())
+
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - df["Close"].shift()).abs(),
+        (df["Low"] - df["Close"].shift()).abs()
+    ], axis=1).max(axis=1)
+    atr_val = float(tr.tail(14).mean())
+    atr_pct = (atr_val / curr_price) * 100
+
+    turnover_cr = (curr_price * curr_vol) / 1e7 if market == "IN" else (curr_price * curr_vol) / 1e6
+    spread_quality = "NARROW" if turnover_cr >= 25 else "WIDE"
+
+    score = 0
+    if rvol >= 2.0: score += 25
+    elif rvol >= 1.5: score += 18
+    elif rvol >= 1.1: score += 8
+    if above_vwap: score += 15
+    if ema_bullish: score += 15
+    if 50 <= rsi_14 <= 70: score += 15
+    if pdh_breakout: score += 12
+    if momentum_pct > 0.3: score += 8
+    if atr_pct >= 1.8: score += 5
+    if spread_quality == "NARROW": score += 5
+
+    return {
+        "ticker": ticker.replace(".NS", ""),
+        "price": round(curr_price, 2),
+        "rvol": round(rvol, 2),
+        "momentum_pct": round(momentum_pct, 2),
+        "vwap": round(vwap, 2),
+        "above_vwap": above_vwap,
+        "rsi_14": rsi_14,
+        "ema_9": round(ema_9, 2),
+        "ema_20": round(ema_20, 2),
+        "ema_bullish": ema_bullish,
+        "pdh": round(pdh, 2),
+        "pdl": round(pdl, 2),
+        "pdh_breakout": pdh_breakout,
+        "pdl_breakdown": pdl_breakdown,
+        "support": round(support, 2),
+        "resistance": round(resistance, 2),
+        "atr_val": round(atr_val, 2),
+        "atr_pct": round(atr_pct, 2),
+        "spread_quality": spread_quality,
+        "quant_score": min(95, score)
+    }
+
+
 def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon", top_n: int = 12) -> dict:
     tickers = WATCHLIST.get(market, WATCHLIST["IN"])
     currency = "₹" if market == "IN" else "$"
     capital = CAPITAL_INR if market == "IN" else 2000
 
-    # 1. Broad Market Trend (Nifty / Nasdaq)
     market_trend = fetch_market_trend(market)
     quant_list = []
 
     for ticker in tickers:
         try:
-            df = fetch_ohlcv_direct(ticker)
-            if len(df) < 22:
-                continue
-
-            curr_open = float(df["Open"].iloc[-1])
-            curr_price = float(df["Close"].iloc[-1])
-            prev_close = float(df["Close"].iloc[-2])
-
-            # 2. Previous Day High (PDH) & Low (PDL)
-            pdh = float(df["High"].iloc[-2])
-            pdl = float(df["Low"].iloc[-2])
-            pdh_breakout = curr_price > pdh
-            pdl_breakdown = curr_price < pdl
-
-            # 3. Price Momentum (Intraday candle strength + gap)
-            momentum_pct = ((curr_price - curr_open) / curr_open) * 100
-
-            # 4. Relative Volume (RVOL)
-            avg_vol = float(df["Volume"].iloc[-15:-1].mean())
-            curr_vol = float(df["Volume"].iloc[-1])
-            rvol = curr_vol / avg_vol if avg_vol > 0 else 1.0
-
-            # 5. VWAP (5-day anchored volume-weighted average price)
-            typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
-            vol_5d = df["Volume"].tail(5).sum()
-            vwap = float((typical_price * df["Volume"]).tail(5).sum() / vol_5d) if vol_5d > 0 else curr_price
-            above_vwap = curr_price > vwap
-
-            # 6. RSI (14) — 50 to 70 is ideal bullish momentum
-            rsi_14 = compute_rsi_14(df["Close"])
-
-            # 7. EMA 9 & EMA 20
-            ema_9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
-            ema_20 = float(df["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
-            ema_bullish = ema_9 > ema_20
-
-            # 8. Support & Resistance (10-day Swing Low / Swing High)
-            support = float(df["Low"].iloc[-11:-1].min())
-            resistance = float(df["High"].iloc[-11:-1].max())
-
-            # 9. ATR (14) Volatility
-            tr = pd.concat([
-                df["High"] - df["Low"],
-                (df["High"] - df["Close"].shift()).abs(),
-                (df["Low"] - df["Close"].shift()).abs()
-            ], axis=1).max(axis=1)
-            atr_val = float(tr.tail(14).mean())
-            atr_pct = (atr_val / curr_price) * 100
-
-            # 10. Bid-Ask Spread Proxy (High Turnover = Narrow Spread)
-            turnover_cr = (curr_price * curr_vol) / 1e7 if market == "IN" else (curr_price * curr_vol) / 1e6
-            spread_quality = "NARROW" if turnover_cr >= 25 else "WIDE"
-
-            # Composite Quantitative Score (0 - 100) using all parameters
-            score = 0
-            if rvol >= 2.0: score += 25
-            elif rvol >= 1.5: score += 18
-            elif rvol >= 1.1: score += 8
-
-            if above_vwap: score += 15
-            if ema_bullish: score += 15
-            if 50 <= rsi_14 <= 70: score += 15
-            if pdh_breakout: score += 12
-            if momentum_pct > 0.3: score += 8
-            if atr_pct >= 1.8: score += 5
-            if spread_quality == "NARROW": score += 5
-
-            quant_list.append({
-                "ticker": ticker.replace(".NS", ""),
-                "price": round(curr_price, 2),
-                "rvol": round(rvol, 2),
-                "momentum_pct": round(momentum_pct, 2),
-                "vwap": round(vwap, 2),
-                "above_vwap": above_vwap,
-                "rsi_14": rsi_14,
-                "ema_9": round(ema_9, 2),
-                "ema_20": round(ema_20, 2),
-                "ema_bullish": ema_bullish,
-                "pdh": round(pdh, 2),
-                "pdl": round(pdl, 2),
-                "pdh_breakout": pdh_breakout,
-                "pdl_breakdown": pdl_breakdown,
-                "support": round(support, 2),
-                "resistance": round(resistance, 2),
-                "atr_val": round(atr_val, 2),
-                "atr_pct": round(atr_pct, 2),
-                "spread_quality": spread_quality,
-                "quant_score": min(95, score)
-            })
-        except Exception as e:
-            print(f"Error fetching {ticker}: {e}")
+            metrics = compute_single_stock_metrics(ticker, market)
+            if metrics:
+                quant_list.append(metrics)
+        except Exception:
             continue
 
-    # Sort by our 12-parameter quant score and take Top N
     quant_list = sorted(quant_list, key=lambda x: x["quant_score"], reverse=True)[:top_n]
 
-    # 11. Fetch News/Catalysts only for top candidates
     for item in quant_list:
         item["headlines"] = fetch_free_news(item["ticker"], market)
 
-    # 12. Call Selected Gemini 4 Model
-    ai_error = None
+    ai_error = ""
+    switch_notice = ""
+    actual_model = model_name
     try:
-        ai_map = analyze_stocks_with_gemini(quant_list, market_trend, model_name=model_name)
+        ai_map, actual_model, switch_notice = analyze_stocks_with_gemini(
+            quant_list, market_trend, model_name=model_name
+        )
     except Exception as e:
         ai_error = str(e)
-        print(f"Gemini ({model_name}) Error: {e}")
         ai_map = {}
 
     intraday_picks, delivery_picks, avoid_list = [], [], []
@@ -228,7 +216,6 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
         if ai:
             style, direction, win_prob, reason = ai.trade_style, ai.direction, ai.win_probability, ai.reason
         else:
-            # Pure Quantitative Fallback if Gemini fails
             if item["quant_score"] >= 75 and item["rvol"] >= 1.5:
                 style, direction, win_prob = "INTRADAY", ("BUY" if item["above_vwap"] else "SHORT"), item["quant_score"]
             elif item["quant_score"] >= 75 and item["ema_bullish"] and 50 <= item["rsi_14"] <= 70:
@@ -243,7 +230,6 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
         price = item["price"]
         qty = max(1, int(capital // price))
 
-        # Target & Stop-Loss anchored by ATR
         if style == "DELIVERY_SWING":
             target_move = max(price * 0.035, item["atr_val"] * 1.8)
             sl_move = target_move * 0.5
@@ -275,6 +261,25 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
         "capital": capital,
         "currency": currency,
         "market_trend": market_trend,
-        "model_used": model_name,
+        "model_used": actual_model,
+        "switch_notice": switch_notice,
         "ai_error": ai_error
     }
+
+
+def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
+    """Detects any stock ticker mentioned in the user's question and fetches live technicals before asking Gemini."""
+    upper_q = question.upper()
+    live_context = {"market": market}
+
+    all_tickers = WATCHLIST["IN"] + WATCHLIST["US"]
+    for t in all_tickers:
+        clean = t.replace(".NS", "")
+        if clean in upper_q:
+            try:
+                mkt = "IN" if t.endswith(".NS") else "US"
+                live_context[clean] = compute_single_stock_metrics(t, mkt)
+            except Exception:
+                pass
+
+    return ask_emergency_trade_advisor(question, live_context, model_name=model_name)
