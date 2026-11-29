@@ -1,8 +1,8 @@
 import os
 from flask import Flask, render_template, request
-from app.services import run_intraday_screener
+from services import run_intraday_screener
 
-app = Flask(__name__, template_folder="app/templates")
+app = Flask(__name__, template_folder="templates")
 
 @app.route("/")
 def dashboard():

@@ -2,7 +2,7 @@ import urllib.parse
 import feedparser
 import yfinance as yf
 import pandas as pd
-from app.gemini.vertex_client import analyze_stocks_with_gemini
+from vertex_client import analyze_stocks_with_gemini
 
 # High-liquidity intraday universes (Add more Nifty F&O or US tickers anytime)
 WATCHLIST = {
