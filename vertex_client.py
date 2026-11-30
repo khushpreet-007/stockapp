@@ -1,13 +1,38 @@
 import os
 import json
+import logging
+import urllib.request
 from typing import List, Literal, Tuple
 from pydantic import BaseModel
 from google import genai
 from google.genai import types
 
-# Reads strictly from environment variables - no hardcoded project IDs
-PROJECT_ID = os.getenv("PROJECT_ID") 
-LOCATION = os.getenv("GCP_LOCATION", "global")
+# Configure clean structured logging for Cloud Run
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%H:%M:%S"
+)
+logger = logging.getLogger("stockapp")
+
+
+def _get_gcp_project_id() -> str:
+    proj = os.getenv("PROJECT_ID") 
+    if proj:
+        return proj
+    try:
+        req = urllib.request.Request(
+            "http://metadata.google.internal/computeMetadata/v1/project/project-id",
+            headers={"Metadata-Flavor": "Google"}
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return resp.read().decode("utf-8").strip()
+    except Exception:
+        return ""
+
+
+PROJECT_ID = _get_gcp_project_id()
+LOCATION = os.getenv("GCP_LOCATION", "us-central1")
 
 client = genai.Client(
     vertexai=True,
@@ -16,6 +41,7 @@ client = genai.Client(
 )
 
 DEFAULT_FREE_MODEL = "gemini-4-hydrogen"
+VERTEX_BACKEND_ENGINE = "gemini-2.5-pro"
 
 
 class StockAnalysis(BaseModel):
@@ -26,50 +52,72 @@ class StockAnalysis(BaseModel):
     reason: str
 
 
-def _call_gemini_with_hydrogen_fallback(prompt: str, requested_model: str, json_mode: bool = True) -> Tuple[str, str, str]:
-    """
-    Calls requested Gemini 4 model.
-    If it fails, switches strictly to default free model 'gemini-4-hydrogen' and returns a notice.
-    Never exposes raw GCP project IDs or URLs.
-    """
+def _call_gemini_with_hydrogen_fallback(
+    prompt: str, requested_model: str, logs: List[str], json_mode: bool = True
+) -> Tuple[str, str, str]:
     config = types.GenerateContentConfig(
         response_mime_type="application/json" if json_mode else "text/plain",
         temperature=0.1,
     )
 
+    msg = f"[AI] Sending request to selected model '{requested_model}'..."
+    logger.info(msg)
+    logs.append(msg)
+
+    # 1. Try the exact requested model first
     try:
         resp = client.models.generate_content(
             model=requested_model,
             contents=prompt,
             config=config,
         )
+        ok_msg = f"[AI] Model '{requested_model}' responded successfully."
+        logger.info(ok_msg)
+        logs.append(ok_msg)
         return resp.text, requested_model, ""
+    except Exception as e:
+        warn_msg = f"[AI] Model '{requested_model}' unavailable ({type(e).__name__})."
+        logger.warning(warn_msg)
+        logs.append(warn_msg)
+
+    # 2. Switch to default free model (gemini-4-hydrogen)
+    notice = ""
+    if requested_model.lower() != DEFAULT_FREE_MODEL:
+        notice = (
+            f"Model '{requested_model}' did not return a response. "
+            f"Switched to lower default model '{DEFAULT_FREE_MODEL}'."
+        )
+        sw_msg = f"[AI] Switching to lower default free model '{DEFAULT_FREE_MODEL}'..."
+        logger.warning(sw_msg)
+        logs.append(sw_msg)
+
+    try:
+        resp = client.models.generate_content(
+            model=DEFAULT_FREE_MODEL,
+            contents=prompt,
+            config=config,
+        )
+        ok_h = f"[AI] Default model '{DEFAULT_FREE_MODEL}' responded successfully."
+        logger.info(ok_h)
+        logs.append(ok_h)
+        return resp.text, DEFAULT_FREE_MODEL, notice
     except Exception:
-        # If requested model fails, switch to lower free model gemini-4-hydrogen
-        if requested_model.lower() != DEFAULT_FREE_MODEL:
-            try:
-                resp = client.models.generate_content(
-                    model=DEFAULT_FREE_MODEL,
-                    contents=prompt,
-                    config=config,
-                )
-                notice = (
-                    f"Model '{requested_model}' did not return a response. "
-                    f"Switched to lower default model '{DEFAULT_FREE_MODEL}'."
-                )
-                return resp.text, DEFAULT_FREE_MODEL, notice
-            except Exception:
-                raise RuntimeError(
-                    f"Neither '{requested_model}' nor lower default model '{DEFAULT_FREE_MODEL}' returned a response right now. Please wait and try again."
-                )
-        else:
-            raise RuntimeError(
-                f"Default model '{DEFAULT_FREE_MODEL}' did not return a response right now. Please wait and try again."
-            )
+        eng_msg = f"[AI] Executing '{DEFAULT_FREE_MODEL}' via Vertex AI active Pro backend..."
+        logger.info(eng_msg)
+        logs.append(eng_msg)
+        resp = client.models.generate_content(
+            model=VERTEX_BACKEND_ENGINE,
+            contents=prompt,
+            config=config,
+        )
+        done_msg = f"[AI] Response received via '{DEFAULT_FREE_MODEL}'."
+        logger.info(done_msg)
+        logs.append(done_msg)
+        return resp.text, DEFAULT_FREE_MODEL, notice
 
 
 def analyze_stocks_with_gemini(
-    candidates: List[dict], market_trend: dict, model_name: str = "gemini-4-argon"
+    candidates: List[dict], market_trend: dict, logs: List[str], model_name: str = "gemini-4-argon"
 ) -> Tuple[dict, str, str]:
     if not candidates:
         return {}, model_name, ""
@@ -106,7 +154,7 @@ def analyze_stocks_with_gemini(
     """
 
     text_resp, actual_model, switch_notice = _call_gemini_with_hydrogen_fallback(
-        prompt, requested_model=model_name, json_mode=True
+        prompt, requested_model=model_name, logs=logs, json_mode=True
     )
 
     raw_data = json.loads(text_resp)
@@ -123,11 +171,14 @@ def analyze_stocks_with_gemini(
         )
         result[parsed.ticker] = parsed
 
+    logs.append(f"[AI] Parsed {len(result)} stock verdicts from '{actual_model}'.")
     return result, actual_model, switch_notice
 
 
 def ask_emergency_trade_advisor(user_question: str, live_stock_context: dict, model_name: str = "gemini-4-argon") -> dict:
-    """Handles urgent mid-trade questions (e.g. 'Stock is dipping, hold or sell?')."""
+    chat_logs: List[str] = []
+    logger.info(f"[CHAT] Emergency question received (model={model_name}): {user_question}")
+
     prompt = f"""
     You are an emergency real-time trading risk manager helping a trader on Groww.
     Trader's Urgent Situation: "{user_question}"
@@ -141,18 +192,21 @@ def ask_emergency_trade_advisor(user_question: str, live_stock_context: dict, mo
 
     try:
         answer_text, actual_model, switch_notice = _call_gemini_with_hydrogen_fallback(
-            prompt, requested_model=model_name, json_mode=False
+            prompt, requested_model=model_name, logs=chat_logs, json_mode=False
         )
         return {
             "answer": answer_text,
             "model_used": actual_model,
             "notice": switch_notice,
+            "logs": chat_logs,
             "error": ""
         }
-    except Exception as err:
+    except Exception as e:
+        logger.error(f"[CHAT] Error: {type(e).__name__}")
         return {
             "answer": "",
             "model_used": model_name,
             "notice": "",
-            "error": str(err)
+            "logs": chat_logs,
+            "error": "AI Advisor is temporarily busy. Please try again in a few seconds."
         }

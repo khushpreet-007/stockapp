@@ -8,7 +8,6 @@
         * { box-sizing: border-box; }
         body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; padding: 16px; margin: 0; line-height: 1.4; }
         
-        /* Top Control Bar */
         .control-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; background: #1e293b; padding: 16px; border-radius: 10px; border: 1px solid #334155; gap: 14px; }
         .form-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
         .field-group { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #94a3b8; }
@@ -26,11 +25,13 @@
         .chat-btn:hover { background: #b91c1c; }
         .chat-reply { margin-top: 10px; padding: 12px; background: #0f172a; border-left: 4px solid #3b82f6; border-radius: 6px; font-size: 13px; white-space: pre-wrap; display: none; }
 
-        /* Notices */
+        /* Notices & Logs */
         .switch-banner { background: #451a03; border: 1px solid #f59e0b; color: #fde68a; padding: 10px 14px; border-radius: 6px; margin-top: 14px; font-size: 13px; }
         .error-banner { background: #7f1d1d; color: #fecaca; padding: 10px 14px; border-radius: 6px; margin-top: 14px; font-size: 13px; }
+        .log-drawer { background: #020617; border: 1px solid #334155; border-radius: 8px; padding: 10px 14px; margin-top: 14px; font-family: monospace; font-size: 12px; color: #94a3b8; }
+        .log-drawer summary { cursor: pointer; color: #38bdf8; font-weight: bold; font-family: system-ui, sans-serif; font-size: 13px; }
+        .log-line { padding: 3px 0; border-bottom: 1px dashed #1e293b; }
 
-        /* Market & Fee Rules Grid */
         .rules-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
         .rule-card { background: #1e293b; border: 1px solid #334155; padding: 12px; border-radius: 8px; font-size: 13px; color: #cbd5e1; }
         .bullish { color: #4ade80; font-weight: bold; }
@@ -53,13 +54,11 @@
         .loss-box { color: #f87171; font-weight: bold; font-size: 15px; }
         .idle-box { text-align: center; padding: 45px 18px; background: #1e293b; border-radius: 10px; margin-top: 20px; border: 1px dashed #475569; }
 
-        /* Interactive Quantity Stepper */
         .qty-control { display: inline-flex; align-items: center; gap: 4px; background: #0f172a; padding: 4px; border-radius: 6px; border: 1px solid #475569; margin-bottom: 6px; }
         .qty-btn { background: #334155; color: #f8fafc; border: none; width: 28px; height: 28px; border-radius: 4px; font-weight: bold; font-size: 16px; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
         .qty-btn:hover { background: #2563eb; }
         .qty-input { width: 54px; text-align: center; background: transparent; color: #f8fafc; border: none; font-weight: bold; font-size: 14px; }
 
-        /* MOBILE RESPONSIVE STYLES */
         @media (max-width: 768px) {
             body { padding: 10px; }
             .control-bar { flex-direction: column; align-items: stretch; }
@@ -124,18 +123,28 @@
     </div>
     {% else %}
 
-    <!-- MODEL SWITCH NOTICE (When requested model fails and switches to gemini-4-hydrogen) -->
     {% if data.switch_notice %}
     <div class="switch-banner">
         🔄 <strong>Model Switch Notice:</strong> {{ data.switch_notice }}
     </div>
     {% endif %}
 
-    <!-- CLEAN ERROR NOTICE (No Project IDs or URLs leaked) -->
     {% if data.ai_error %}
     <div class="error-banner">
         ⚠️ <strong>Model Status:</strong> {{ data.ai_error }} Showing 12-parameter Python quantitative results below.
     </div>
+    {% endif %}
+
+    <!-- STEP-BY-STEP EXECUTION LOG DRAWER -->
+    {% if data.logs %}
+    <details class="log-drawer">
+        <summary>📋 View Step-by-Step Execution Logs ({{ data.logs|length }} events)</summary>
+        <div style="margin-top: 8px;">
+            {% for line in data.logs %}
+            <div class="log-line">{{ line }}</div>
+            {% endfor %}
+        </div>
+    </details>
     {% endif %}
 
     <!-- MARKET TREND + GROWW RULES -->
@@ -358,10 +367,14 @@
                 if (data.notice) {
                     header = '🔄 ' + data.notice + '\n\n';
                 }
+                let logFooter = '';
+                if (data.logs && data.logs.length > 0) {
+                    logFooter = '\n\n--- Execution Logs ---\n' + data.logs.join('\n');
+                }
                 if (data.error) {
-                    replyBox.innerText = '⚠️ ' + data.error;
+                    replyBox.innerText = '⚠️ ' + data.error + logFooter;
                 } else {
-                    replyBox.innerText = header + '🤖 [' + data.model_used + ']:\n' + data.answer;
+                    replyBox.innerText = header + '🤖 [' + data.model_used + ']:\n' + data.answer + logFooter;
                 }
             } catch (e) {
                 replyBox.innerText = '⚠️ Unable to reach server right now.';

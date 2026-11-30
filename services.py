@@ -1,8 +1,12 @@
+import time
+import logging
 import urllib.parse
 import requests
 import feedparser
 import pandas as pd
 from vertex_client import analyze_stocks_with_gemini, ask_emergency_trade_advisor
+
+logger = logging.getLogger("stockapp")
 
 CAPITAL_INR = 50000
 
@@ -178,35 +182,54 @@ def compute_single_stock_metrics(ticker: str, market: str) -> dict | None:
 
 
 def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon", top_n: int = 12) -> dict:
+    start_ts = time.time()
+    logs: list[str] = []
+
     tickers = WATCHLIST.get(market, WATCHLIST["IN"])
     currency = "₹" if market == "IN" else "$"
     capital = CAPITAL_INR if market == "IN" else 2000
 
-    market_trend = fetch_market_trend(market)
-    quant_list = []
+    init_msg = f"[START] Scanning {len(tickers)} stocks for market='{market}' with requested model='{model_name}'."
+    logger.info(init_msg)
+    logs.append(init_msg)
 
+    market_trend = fetch_market_trend(market)
+    trend_msg = f"[INDEX] {market_trend['index']} is {market_trend['trend']} ({market_trend['change_pct']}%) at {market_trend['level']}."
+    logger.info(trend_msg)
+    logs.append(trend_msg)
+
+    quant_list = []
     for ticker in tickers:
         try:
             metrics = compute_single_stock_metrics(ticker, market)
             if metrics:
                 quant_list.append(metrics)
-        except Exception:
-            continue
+        except Exception as e:
+            err_m = f"[DATA] Skipped {ticker} ({type(e).__name__})"
+            logger.warning(err_m)
+            logs.append(err_m)
 
     quant_list = sorted(quant_list, key=lambda x: x["quant_score"], reverse=True)[:top_n]
+    top_tickers_str = ", ".join([f"{x['ticker']}({x['quant_score']})" for x in quant_list])
+    q_msg = f"[QUANT] Top {len(quant_list)} stocks ranked by 12 parameters: {top_tickers_str}"
+    logger.info(q_msg)
+    logs.append(q_msg)
 
     for item in quant_list:
         item["headlines"] = fetch_free_news(item["ticker"], market)
+    logs.append(f"[NEWS] Fetched 24-48h Google RSS headlines for top {len(quant_list)} candidates.")
 
     ai_error = ""
     switch_notice = ""
     actual_model = model_name
     try:
         ai_map, actual_model, switch_notice = analyze_stocks_with_gemini(
-            quant_list, market_trend, model_name=model_name
+            quant_list, market_trend, logs=logs, model_name=model_name
         )
     except Exception as e:
         ai_error = str(e)
+        logger.error(f"[AI ERROR] {ai_error}")
+        logs.append(f"[AI ERROR] {ai_error}")
         ai_map = {}
 
     intraday_picks, delivery_picks, avoid_list = [], [], []
@@ -254,6 +277,14 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
             item["is_red"] = win_prob <= 55
             avoid_list.append(item)
 
+    elapsed = round(time.time() - start_ts, 2)
+    fin_msg = (
+        f"[DONE] Scan finished in {elapsed}s | Intraday(>=75%): {len(intraday_picks)} | "
+        f"Delivery(>=75%): {len(delivery_picks)} | Avoid/Wait: {len(avoid_list)}"
+    )
+    logger.info(fin_msg)
+    logs.append(fin_msg)
+
     return {
         "intraday": intraday_picks,
         "delivery": delivery_picks,
@@ -263,12 +294,12 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
         "market_trend": market_trend,
         "model_used": actual_model,
         "switch_notice": switch_notice,
-        "ai_error": ai_error
+        "ai_error": ai_error,
+        "logs": logs
     }
 
 
 def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
-    """Detects any stock ticker mentioned in the user's question and fetches live technicals before asking Gemini."""
     upper_q = question.upper()
     live_context = {"market": market}
 
@@ -279,6 +310,7 @@ def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
             try:
                 mkt = "IN" if t.endswith(".NS") else "US"
                 live_context[clean] = compute_single_stock_metrics(t, mkt)
+                logger.info(f"[CHAT] Attached live technicals for {clean}")
             except Exception:
                 pass
 
