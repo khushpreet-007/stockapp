@@ -41,12 +41,10 @@ client = genai.Client(
 )
 
 
-for model in ["gemini-4-argon", "gemini-4-neon", "gemini-4-carbon"]:
-    try:
-        res = client.models.generate_content(model=model, contents="Reply with OK")
-        print(f"{model}: SUCCESS -> {res.text.strip()}")
-    except Exception as e:
-        print(f"{model}: FAILED -> {e}")
+# Lists the actual real Gemini models available on your Vertex AI project
+for m in client.models.list():
+    if "gemini" in m.name.lower():
+        print("AVAILABLE ON YOUR GCP:", m.name)
 
 DEFAULT_FREE_MODEL = "gemini-4-hydrogen"
 VERTEX_BACKEND_ENGINE = "gemini-2.5-pro"
