@@ -43,20 +43,15 @@ def _get_gcp_project_id() -> str:
 
 
 PROJECT_ID = _get_gcp_project_id()
-# Gemini 4 models on Vertex AI are served on 'global', 'us', or 'eu'
 LOCATION = os.getenv("GCP_LOCATION", "global").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 
 def _create_vertex_client() -> genai.Client:
-    """
-    Creates the Vertex AI client and explicitly sets https://aiplatform.googleapis.com
-    when location='global' to prevent the HTML 404 (global-aiplatform) routing bug.
-    """
     if LOCATION == "global":
         base_url = "https://aiplatform.googleapis.com"
     else:
-        base_url = f"https://{LOCATION}-aiplatform.googleapis.com"
+        base_url = "https://" + LOCATION + "-aiplatform.googleapis.com"
 
     return genai.Client(
         vertexai=True,
@@ -68,7 +63,6 @@ def _create_vertex_client() -> genai.Client:
 
 client = _create_vertex_client()
 
-# Optional Gemini Developer API client if GEMINI_API_KEY is set in environment
 api_key_client: Optional[genai.Client] = (
     genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 )
@@ -97,8 +91,6 @@ def _build_config(
     if chosen_level not in valid_levels:
         chosen_level = "MEDIUM"
 
-    # Gemini 4 models use thinking_config (and ignore temperature).
-    # Thinking tokens count toward max_output_tokens, so we allocate ample headroom.
     kwargs: dict = {
         "thinking_config": types.ThinkingConfig(thinking_level=chosen_level),
         "max_output_tokens": 32768,
@@ -119,7 +111,6 @@ def _generate_single_model(
     config: types.GenerateContentConfig,
     logs: List[str],
 ) -> str:
-    """Calls Vertex AI first; if GEMINI_API_KEY is configured and Vertex fails, retries via API key."""
     try:
         resp = client.models.generate_content(
             model=model_name,
@@ -127,13 +118,13 @@ def _generate_single_model(
             config=config,
         )
         if not resp.text:
-            raise RuntimeError(f"Empty response from '{}' on Vertex AI.")
+            raise RuntimeError("Empty response from '" + model_name + "' on Vertex AI.")
         return resp.text
     except Exception as vertex_err:
         if api_key_client is not None:
             key_msg = (
-                f"[AI] Vertex AI returned {type(vertex_err).__name__} for '{}'; "
-                f"retrying '{}' via GEMINI_API_KEY..."
+                "[AI] Vertex AI returned %s for '%s'; retrying via GEMINI_API_KEY..."
+                % (type(vertex_err).__name__, model_name)
             )
             logger.warning(key_msg)
             logs.append(key_msg)
@@ -143,7 +134,7 @@ def _generate_single_model(
                 config=config,
             )
             if not resp.text:
-                raise RuntimeError(f"Empty response from '{}' via API key.")
+                raise RuntimeError("Empty response from '" + model_name + "' via API key.")
             return resp.text
         raise vertex_err
 
@@ -165,23 +156,31 @@ def _call_gemini_with_hydrogen_fallback(
         json_schema=json_schema,
     )
 
-    msg = f"[AI] Sending request to selected model '{}' (thinking={thinking_level}, location={LOCATION})..."
+    msg = "[AI] Sending request to selected model '%s' (thinking=%s, location=%s)..." % (
+        requested_model,
+        thinking_level,
+        LOCATION,
+    )
     logger.info(msg)
     logs.append(msg)
 
     # 1. Try the exact requested Gemini 4 model first (Carbon, Neon, Argon, or Hydrogen)
     try:
         text = _generate_single_model(requested_model, prompt, config, logs)
-        ok_msg = f"[AI] Model '{}' responded successfully."
+        ok_msg = "[AI] Model '%s' responded successfully." % requested_model
         logger.info(ok_msg)
         logs.append(ok_msg)
         return text, requested_model, ""
     except Exception as e:
-        warn_msg = f"[AI] Model '{}' unavailable ({type(e).__name__}: {e})."
+        warn_msg = "[AI] Model '%s' unavailable (%s: %s)." % (
+            requested_model,
+            type(e).__name__,
+            str(e),
+        )
         logger.warning(warn_msg)
         logs.append(warn_msg)
 
-    # 2. Build honest Gemini 4 fallback order (e.g., Carbon/Neon -> Argon -> Hydrogen)
+    # 2. Honest Gemini 4 fallback chain (Carbon/Neon -> Argon -> Hydrogen)
     fallback_candidates = []
     if requested_model in ("gemini-4-carbon", "gemini-4-neon"):
         fallback_candidates.append("gemini-4-argon")
@@ -190,7 +189,7 @@ def _call_gemini_with_hydrogen_fallback(
 
     last_error: Optional[Exception] = None
     for fb_model in fallback_candidates:
-        sw_msg = f"[AI] Switching to fallback model '{fb_model}'..."
+        sw_msg = "[AI] Switching to fallback model '%s'..." % fb_model
         logger.warning(sw_msg)
         logs.append(sw_msg)
 
@@ -202,22 +201,24 @@ def _call_gemini_with_hydrogen_fallback(
         try:
             text = _generate_single_model(fb_model, prompt, fb_config, logs)
             notice = (
-                f"Model '{}' was unavailable on your GCP project/quota. "
-                f"Switched to '{fb_model}'."
+                "Model '%s' was unavailable on your GCP project/quota. Switched to '%s'."
+                % (requested_model, fb_model)
             )
-            ok_fb = f"[AI] Fallback model '{fb_model}' responded successfully."
+            ok_fb = "[AI] Fallback model '%s' responded successfully." % fb_model
             logger.info(ok_fb)
             logs.append(ok_fb)
             return text, fb_model, notice
         except Exception as fb_err:
             last_error = fb_err
-            err_fb = f"[AI] Fallback model '{fb_model}' failed ({type(fb_err).__name__}: {fb_err})."
+            err_fb = "[AI] Fallback model '%s' failed (%s: %s)." % (
+                fb_model,
+                type(fb_err).__name__,
+                str(fb_err),
+            )
             logger.warning(err_fb)
             logs.append(err_fb)
 
-    raise RuntimeError(
-        f"All Gemini 4 models failed. Last error: {last_error}"
-    )
+    raise RuntimeError("All Gemini 4 models failed. Last error: " + str(last_error))
 
 
 def analyze_stocks_with_gemini(
@@ -229,39 +230,34 @@ def analyze_stocks_with_gemini(
     if not candidates:
         return {}, model_name, ""
 
-    # Use LOW thinking for Carbon so Cloud Run requests stay fast and responsive;
-    # MEDIUM for Neon, Argon, and Hydrogen.
     thinking_level = "LOW" if model_name == "gemini-4-carbon" else "MEDIUM"
 
-    prompt = f"""You are an elite intraday & swing trading risk manager.
-Overall Market Index Trend: {json.dumps(market_trend)}
-
-Each stock below has exact Python-calculated technicals:
-RVOL, Momentum %, Above VWAP, RSI 14, EMA 9 > EMA 20, PDH/PDL Breakout, Support/Resistance, ATR%, Spread Liquidity, and News.
-
-Rules:
-1. 'INTRADAY' (Same day): Needs strong RVOL (>=1.5x), Above VWAP (for BUY) or Below VWAP (for SHORT), EMA 9/20 alignment, and catalyst.
-2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, EMA 9 > EMA 20, RSI between 50-70, and catalyst for 3.5%+ move.
-3. 'AVOID': Anything with ~50% coin-flip odds, weak volume, or traps.
-4. STRICT RULE: Only assign win_probability >= 75 to A+ high-conviction trades. Give <= 50 to average setups.
-5. Keep 'reason' to 1 short plain-English sentence.
-
-Return ONLY valid JSON matching this exact structure:
-{{
-  "analyses": [
-    {{
-      "ticker": "RELIANCE",
-      "trade_style": "INTRADAY",
-      "direction": "BUY",
-      "win_probability": 78,
-      "reason": "Strong 2.1x RVOL breakout above VWAP and PDH with bullish Nifty trend."
-    }}
-  ]
-}}
-
-Candidates Data:
-{json.dumps(candidates)}
-"""
+    prompt = (
+        "You are an elite intraday & swing trading risk manager.\n"
+        "Overall Market Index Trend: " + json.dumps(market_trend) + "\n\n"
+        "Each stock below has exact Python-calculated technicals:\n"
+        "RVOL, Momentum %, Above VWAP, RSI 14, EMA 9 > EMA 20, PDH/PDL Breakout, "
+        "Support/Resistance, ATR%, Spread Liquidity, and News.\n\n"
+        "Rules:\n"
+        "1. 'INTRADAY' (Same day): Needs strong RVOL (>=1.5x), Above VWAP (for BUY) or Below VWAP (for SHORT), EMA 9/20 alignment, and catalyst.\n"
+        "2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, EMA 9 > EMA 20, RSI between 50-70, and catalyst for 3.5%+ move.\n"
+        "3. 'AVOID': Anything with ~50% coin-flip odds, weak volume, or traps.\n"
+        "4. STRICT RULE: Only assign win_probability >= 75 to A+ high-conviction trades. Give <= 50 to average setups.\n"
+        "5. Keep 'reason' to 1 short plain-English sentence.\n\n"
+        "Return ONLY valid JSON matching this exact structure:\n"
+        "{\n"
+        '  "analyses": [\n'
+        "    {\n"
+        '      "ticker": "RELIANCE",\n'
+        '      "trade_style": "INTRADAY",\n'
+        '      "direction": "BUY",\n'
+        '      "win_probability": 78,\n'
+        '      "reason": "Strong 2.1x RVOL breakout above VWAP and PDH with bullish Nifty trend."\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "Candidates Data:\n" + json.dumps(candidates)
+    )
 
     text_resp, actual_model, switch_notice = _call_gemini_with_hydrogen_fallback(
         prompt=prompt,
@@ -276,24 +272,22 @@ Candidates Data:
 
     result: Dict[str, StockAnalysis] = {}
     for item in items:
+        raw_ticker = item.get("ticker") or ""
+        clean_ticker = raw_ticker.replace(".NS", "").strip()
+        raw_style = item.get("trade_style", "AVOID")
+        raw_dir = item.get("direction", "AVOID")
+        raw_reason = item.get("reason") or "Technical & news evaluation"
+
         parsed = StockAnalysis(
-            ticker=str(item.get("ticker", "")).replace(".NS", "").strip(),
-            trade_style=(
-                item.get("trade_style", "AVOID")
-                if item.get("trade_style") in ("INTRADAY", "DELIVERY_SWING", "AVOID")
-                else "AVOID"
-            ),
-            direction=(
-                item.get("direction", "AVOID")
-                if item.get("direction") in ("BUY", "SHORT", "AVOID")
-                else "AVOID"
-            ),
+            ticker=clean_ticker,
+            trade_style=raw_style if raw_style in ("INTRADAY", "DELIVERY_SWING", "AVOID") else "AVOID",
+            direction=raw_dir if raw_dir in ("BUY", "SHORT", "AVOID") else "AVOID",
             win_probability=int(item.get("win_probability", 50)),
-            reason=str(item.get("reason", "Technical & news evaluation")),
+            reason=raw_reason,
         )
         result[parsed.ticker] = parsed
 
-    logs.append(f"[AI] Parsed {len(result)} stock verdicts from '{}'.")
+    logs.append("[AI] Parsed %d stock verdicts from '%s'." % (len(result), actual_model))
     return result, actual_model, switch_notice
 
 
@@ -303,24 +297,24 @@ def ask_emergency_trade_advisor(
     model_name: str = "gemini-4-argon",
 ) -> dict:
     chat_logs: List[str] = []
-    logger.info(f"[CHAT] Emergency question received (model='{}'): {}")
+    logger.info("[CHAT] Emergency question received (model='%s'): %s", model_name, user_question)
 
-    prompt = f"""You are an emergency real-time trading risk manager helping a trader on Groww.
-Trader's Urgent Situation: "{}"
-Live Technical Snapshot of Mentioned Stock(s): {json.dumps(live_stock_context)}
-
-Give a direct, no-nonsense answer in 3 short bullet points:
-1. VERDICT: Start with [HOLD], [SELL / EXIT NOW], or [KEEP STOP-LOSS AT X].
-2. WHY: Explain using live VWAP, Support/PDL, EMA9/20, and RVOL from the snapshot.
-3. GROWW REMINDER: Mention exact price invalidation level (and 3:20 PM IST auto-square-off if intraday).
-"""
+    prompt = (
+        "You are an emergency real-time trading risk manager helping a trader on Groww.\n"
+        'Trader\'s Urgent Situation: "' + user_question + '"\n'
+        "Live Technical Snapshot of Mentioned Stock(s): " + json.dumps(live_stock_context) + "\n\n"
+        "Give a direct, no-nonsense answer in 3 short bullet points:\n"
+        "1. VERDICT: Start with [HOLD], [SELL / EXIT NOW], or [KEEP STOP-LOSS AT X].\n"
+        "2. WHY: Explain using live VWAP, Support/PDL, EMA9/20, and RVOL from the snapshot.\n"
+        "3. GROWW REMINDER: Mention exact price invalidation level (and 3:20 PM IST auto-square-off if intraday)."
+    )
 
     try:
         answer_text, actual_model, switch_notice = _call_gemini_with_hydrogen_fallback(
             prompt=prompt,
             requested_model=model_name,
             logs=chat_logs,
-            thinking_level="LOW",  # Fast real-time latency for emergency trading chat
+            thinking_level="LOW",
             json_schema=None,
         )
         return {
@@ -331,11 +325,11 @@ Give a direct, no-nonsense answer in 3 short bullet points:
             "error": "",
         }
     except Exception as e:
-        logger.error(f"[CHAT] Error ({type(e).__name__}): {e}")
+        logger.error("[CHAT] Error (%s): %s", type(e).__name__, str(e))
         return {
             "answer": "",
             "model_used": model_name,
             "notice": "",
             "logs": chat_logs,
-            "error": f"AI Advisor is temporarily unavailable ({type(e).__name__}). Please try again.",
+            "error": "AI Advisor is temporarily unavailable (%s). Please try again." % type(e).__name__,
         }

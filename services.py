@@ -3,6 +3,7 @@ import time
 import logging
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, List, Optional
 import requests
 import feedparser
 import pandas as pd
@@ -64,7 +65,7 @@ def calculate_groww_charges(entry_price: float, target_price: float, qty: int, m
 
 
 def fetch_ohlcv_direct(ticker: str) -> pd.DataFrame:
-    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?range=2mo&interval=1d"
+    url = "https://query2.finance.yahoo.com/v8/finance/chart/" + ticker + "?range=2mo&interval=1d"
     resp = SESSION.get(url, timeout=8)
     resp.raise_for_status()
     quote = resp.json()["chart"]["result"][0]["indicators"]["quote"][0]
@@ -97,11 +98,15 @@ def fetch_market_trend(market: str) -> dict:
         return {"index": idx_name, "trend": "NEUTRAL", "change_pct": 0.0, "level": 0.0}
 
 
-def fetch_free_news(ticker: str, market: str) -> list[str]:
+def fetch_free_news(ticker: str, market: str) -> List[str]:
     clean_name = ticker.replace(".NS", "")
-    query = f"{clean_name} stock NSE" if market == "IN" else f"{clean_name} stock"
+    query = (clean_name + " stock NSE") if market == "IN" else (clean_name + " stock")
     encoded = urllib.parse.quote(query)
-    rss_url = f"https://news.google.com/rss/search?q={encoded}+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
+    rss_url = (
+        "https://news.google.com/rss/search?q="
+        + encoded
+        + "+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
+    )
     try:
         resp = SESSION.get(rss_url, timeout=5)
         feed = feedparser.parse(resp.content)
@@ -121,7 +126,7 @@ def compute_rsi_14(series: pd.Series) -> float:
     return round(100 - (100 / (1 + rs)), 1)
 
 
-def compute_single_stock_metrics(ticker: str, market: str) -> dict | None:
+def compute_single_stock_metrics(ticker: str, market: str) -> Optional[Dict]:
     df = fetch_ohlcv_direct(ticker)
     if len(df) < 22:
         return None
@@ -214,25 +219,30 @@ def run_intraday_screener(
     top_n: int = 12,
 ) -> dict:
     start_ts = time.time()
-    logs: list[str] = []
+    logs: List[str] = []
 
     tickers = WATCHLIST.get(market, WATCHLIST["IN"])
     currency = "₹" if market == "IN" else "$"
     capital = CAPITAL_INR if market == "IN" else 2000
 
-    init_msg = f"[START] Scanning {len(tickers)} stocks for market='{market}' with requested model='{}'."
+    init_msg = "[START] Scanning %d stocks for market='%s' with requested model='%s'." % (
+        len(tickers),
+        market,
+        model_name,
+    )
     logger.info(init_msg)
     logs.append(init_msg)
 
     market_trend = fetch_market_trend(market)
-    trend_msg = (
-        f"[INDEX] {market_trend['index']} is {market_trend['trend']} "
-        f"({market_trend['change_pct']}%) at {market_trend['level']}."
+    trend_msg = "[INDEX] %s is %s (%s%%) at %s." % (
+        market_trend["index"],
+        market_trend["trend"],
+        market_trend["change_pct"],
+        market_trend["level"],
     )
     logger.info(trend_msg)
     logs.append(trend_msg)
 
-    # Parallel fetch of OHLCV technicals across all watchlist tickers
     quant_list = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         future_to_ticker = {
@@ -246,17 +256,21 @@ def run_intraday_screener(
                 if metrics:
                     quant_list.append(metrics)
             except Exception as e:
-                err_m = f"[DATA] Skipped {tkr} ({type(e).__name__})"
+                err_m = "[DATA] Skipped %s (%s)" % (tkr, type(e).__name__)
                 logger.warning(err_m)
                 logs.append(err_m)
 
     quant_list = sorted(quant_list, key=lambda x: x["quant_score"], reverse=True)[:top_n]
-    top_tickers_str = ", ".join([f"{x['ticker']}({x['quant_score']})" for x in quant_list])
-    q_msg = f"[QUANT] Top {len(quant_list)} stocks ranked by 12 parameters: {top_tickers_str}"
+    top_tickers_str = ", ".join(
+        ["%s(%s)" % (x["ticker"], x["quant_score"]) for x in quant_list]
+    )
+    q_msg = "[QUANT] Top %d stocks ranked by 12 parameters: %s" % (
+        len(quant_list),
+        top_tickers_str,
+    )
     logger.info(q_msg)
     logs.append(q_msg)
 
-    # Parallel fetch of Google News RSS headlines for top candidates
     with ThreadPoolExecutor(max_workers=6) as pool:
         future_to_item = {
             pool.submit(fetch_free_news, item["ticker"], market): item
@@ -269,7 +283,9 @@ def run_intraday_screener(
             except Exception:
                 item["headlines"] = []
 
-    logs.append(f"[NEWS] Fetched 24-48h Google RSS headlines for top {len(quant_list)} candidates.")
+    logs.append(
+        "[NEWS] Fetched 24-48h Google RSS headlines for top %d candidates." % len(quant_list)
+    )
 
     ai_error = ""
     switch_notice = ""
@@ -279,9 +295,9 @@ def run_intraday_screener(
             quant_list, market_trend, logs=logs, model_name=model_name
         )
     except Exception as e:
-        ai_error = str(e)
-        logger.error(f"[AI ERROR] {ai_error}")
-        logs.append(f"[AI ERROR] {ai_error}")
+        ai_error = "%s: %s" % (type(e).__name__, e)
+        logger.error("[AI ERROR] %s", ai_error)
+        logs.append("[AI ERROR] " + ai_error)
         ai_map = {}
 
     intraday_picks, delivery_picks, avoid_list = [], [], []
@@ -345,9 +361,8 @@ def run_intraday_screener(
 
     elapsed = round(time.time() - start_ts, 2)
     fin_msg = (
-        f"[DONE] Scan finished in {elapsed}s (model='{}') | "
-        f"Intraday(>=75%): {len(intraday_picks)} | "
-        f"Delivery(>=75%): {len(delivery_picks)} | Avoid/Wait: {len(avoid_list)}"
+        "[DONE] Scan finished in %ss (model='%s') | Intraday(>=75%%): %d | Delivery(>=75%%): %d | Avoid/Wait: %d"
+        % (elapsed, actual_model, len(intraday_picks), len(delivery_picks), len(avoid_list))
     )
     logger.info(fin_msg)
     logs.append(fin_msg)
@@ -373,12 +388,12 @@ def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
     all_tickers = WATCHLIST["IN"] + WATCHLIST["US"]
     for t in all_tickers:
         clean = t.replace(".NS", "")
-        # Word-boundary match prevents short tickers like 'LT' or 'HAL' from matching ordinary words
-        if re.search(rf"\b{re.escape(clean)}\b", upper_q):
+        pattern = r"\b" + re.escape(clean) + r"\b"
+        if re.search(pattern, upper_q):
             try:
                 mkt = "IN" if t.endswith(".NS") else "US"
                 live_context[clean] = compute_single_stock_metrics(t, mkt)
-                logger.info(f"[CHAT] Attached live technicals for {clean}")
+                logger.info("[CHAT] Attached live technicals for %s", clean)
             except Exception:
                 pass
 
