@@ -17,9 +17,10 @@ logger = logging.getLogger("stockapp")
 
 
 def _get_gcp_project_id() -> str:
-    proj = os.getenv("PROJECT_ID") 
-    if proj:
-        return proj
+    for env_var in ("PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
+        proj = os.getenv(env_var, "").strip()
+        if proj:
+            return proj
     try:
         req = urllib.request.Request(
             "http://metadata.google.internal/computeMetadata/v1/project/project-id",
@@ -30,15 +31,22 @@ def _get_gcp_project_id() -> str:
     except Exception:
         return ""
 
-
 PROJECT_ID = _get_gcp_project_id()
-LOCATION = os.getenv("GCP_LOCATION", "us-central1")
+LOCATION = os.getenv("GCP_LOCATION", "global")
 
 client = genai.Client(
     vertexai=True,
     project=PROJECT_ID,
     location=LOCATION
 )
+
+
+for model in ["gemini-4-argon", "gemini-4-neon", "gemini-4-carbon"]:
+    try:
+        res = client.models.generate_content(model=model, contents="Reply with OK")
+        print(f"{model}: SUCCESS -> {res.text.strip()}")
+    except Exception as e:
+        print(f"{model}: FAILED -> {e}")
 
 DEFAULT_FREE_MODEL = "gemini-4-hydrogen"
 VERTEX_BACKEND_ENGINE = "gemini-2.5-pro"
