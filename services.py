@@ -13,17 +13,105 @@ logger = logging.getLogger("stockapp")
 
 CAPITAL_INR = 50000
 
+
 WATCHLIST = {
     "IN": [
-        "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
-        "SBIN.NS", "TATAMOTORS.NS", "BAJFINANCE.NS", "LT.NS", "AXISBANK.NS",
-        "SUNPHARMA.NS", "MARUTI.NS", "ZOMATO.NS", "TRENT.NS", "HAL.NS",
+        # Large Cap / Index Heavyweights
+        "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS",
+        "ICICIBANK.NS", "SBIN.NS", "BHARTIARTL.NS", "LT.NS",
+        "ITC.NS", "KOTAKBANK.NS", "AXISBANK.NS", "HINDUNILVR.NS",
+
+        # Banking & Financial Services
+        "BAJFINANCE.NS", "BAJAJFINSV.NS", "INDUSINDBK.NS",
+        "BANKBARODA.NS", "PNB.NS", "CANBK.NS", "SHRIRAMFIN.NS",
+        "CHOLAFIN.NS", "MUTHOOTFIN.NS", "FEDERALBNK.NS",
+
+        # IT & Technology
+        "WIPRO.NS", "HCLTECH.NS", "TECHM.NS", "LTIM.NS",
+        "PERSISTENT.NS", "COFORGE.NS", "MPHASIS.NS",
+
+        # Pharma & Healthcare
+        "SUNPHARMA.NS", "DRREDDY.NS", "CIPLA.NS", "DIVISLAB.NS",
+        "LUPIN.NS", "AUROPHARMA.NS", "APOLLOHOSP.NS",
+        "MAXHEALTH.NS", "ZYDUSLIFE.NS",
+
+        # Automobile & EV
+        "MARUTI.NS", "M&M.NS", "TATAMOTORS.NS", "HEROMOTOCO.NS",
+        "EICHERMOT.NS", "BAJAJ-AUTO.NS", "TVSMOTOR.NS",
+        "ASHOKLEY.NS", "BOSCHLTD.NS",
+
+        # Defence & Aerospace
+        "HAL.NS", "BEL.NS", "BHEL.NS", "BDL.NS",
+        "MAZDOCK.NS", "COCHINSHIP.NS", "GRSE.NS",
+
+        # Energy, Power & Utilities
+        "ONGC.NS", "IOC.NS", "BPCL.NS", "POWERGRID.NS",
+        "NTPC.NS", "TATAPOWER.NS", "ADANIPOWER.NS",
+        "JSWENERGY.NS", "GAIL.NS", "PETRONET.NS",
+
+        # Infrastructure, Construction & Capital Goods
+        "ADANIPORTS.NS", "ULTRACEMCO.NS", "GRASIM.NS",
+        "TATASTEEL.NS", "JSWSTEEL.NS", "HINDALCO.NS",
+        "JINDALSTEL.NS", "SIEMENS.NS", "ABB.NS",
+        "CUMMINSIND.NS", "POLYCAB.NS",
+
+        # FMCG & Consumer
+        "ITC.NS", "NESTLEIND.NS", "BRITANNIA.NS",
+        "TITAN.NS", "ASIANPAINT.NS", "PIDILITIND.NS",
+        "TRENT.NS", "DMART.NS", "NYKAA.NS",
+
+        # Telecom, Internet & New-Age
+        "BHARTIARTL.NS", "ETERNAL.NS", "SWIGGY.NS",
+        "PAYTM.NS", "INDUSTOWER.NS",
+
+        # Chemicals & Specialty Materials
+        "SRF.NS", "DEEPAKNTR.NS", "NAVINFLUOR.NS",
+        "PIIND.NS", "ATUL.NS",
+
+        # High-Momentum / Mid-Cap Candidates
+        "PERSISTENT.NS", "DIXON.NS", "VOLTAS.NS",
+        "CROMPTON.NS", "BSE.NS", "CDSL.NS",
+        "MCX.NS", "POLICYBZR.NS", "RVNL.NS",
+        "IRFC.NS", "IRCTC.NS", "SUZLON.NS",
     ],
+
     "US": [
+        # Mega-Cap Technology
         "NVDA", "META", "GOOGL", "AAPL", "MSFT",
-        "AMZN", "TSLA", "AMD", "NFLX", "PLTR",
+        "AMZN", "TSLA", "AMD", "NFLX", "AVGO",
+        "ORCL", "CRM", "ADBE", "CSCO", "QCOM",
+
+        # AI, Semiconductors & Infrastructure
+        "PLTR", "ARM", "MU", "SMCI", "ANET",
+        "TSM", "ASML", "INTC", "MRVL", "SNPS",
+        "CDNS", "AMAT", "LRCX", "KLAC",
+
+        # Cloud & Software
+        "NOW", "PANW", "CRWD", "SNOW", "DDOG",
+        "NET", "MDB", "SHOP", "UBER", "APP",
+
+        # Financials
+        "JPM", "BAC", "GS", "MS", "V",
+        "MA", "AXP", "COIN", "HOOD",
+
+        # Consumer & Retail
+        "WMT", "COST", "HD", "MCD", "NKE",
+        "DIS", "ABNB", "BKNG", "SBUX",
+
+        # Healthcare & Pharma
+        "LLY", "NVO", "JNJ", "ABBV", "MRK",
+        "UNH", "ISRG", "AMGN",
+
+        # Energy & Industrials
+        "XOM", "CVX", "CAT", "GE", "GEV",
+        "BA", "RTX", "LMT", "DE", "ETN",
+
+        # High-Momentum / Growth
+        "PLTR", "MSTR", "RBLX", "HOOD", "IONQ",
+        "RKLB", "ASTS", "SOFI", "RIVN", "LCID",
     ],
 }
+
 
 SESSION = requests.Session()
 SESSION.headers.update({
