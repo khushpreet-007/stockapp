@@ -7,7 +7,6 @@ from pydantic import BaseModel
 from google import genai
 from google.genai import types
 
-# Configure clean structured logging for Cloud Run
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -15,7 +14,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("stockapp")
 
-# Distinct Gemini 4 models and their supported thinking levels
 GEMINI_4_MODELS: Dict[str, Tuple[str, ...]] = {
     "gemini-4-carbon": ("LOW", "MEDIUM", "HIGH"),
     "gemini-4-neon": ("LOW", "MEDIUM", "HIGH", "XHIGH"),
@@ -53,18 +51,21 @@ def _create_vertex_client() -> genai.Client:
     else:
         base_url = "https://" + LOCATION + "-aiplatform.googleapis.com"
 
+    # 25,000 ms (25s) hard timeout per model call so Gunicorn NEVER times out!
     return genai.Client(
         vertexai=True,
         project=PROJECT_ID,
         location=LOCATION,
-        http_options=types.HttpOptions(base_url=base_url),
+        http_options=types.HttpOptions(base_url=base_url, timeout=25000),
     )
 
 
 client = _create_vertex_client()
 
 api_key_client: Optional[genai.Client] = (
-    genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+    genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=25000))
+    if GEMINI_API_KEY
+    else None
 )
 
 
@@ -76,31 +77,24 @@ class StockAnalysis(BaseModel):
     reason: str
 
 
-class StockAnalysisBatch(BaseModel):
-    analyses: List[StockAnalysis]
-
-
 def _build_config(
     model_name: str,
-    thinking_level: str = "MEDIUM",
-    json_schema: Optional[type] = None,
+    thinking_level: str = "LOW",
+    json_mode: bool = True,
 ) -> types.GenerateContentConfig:
     model_key = model_name.lower().strip()
     valid_levels = GEMINI_4_MODELS.get(model_key, ("LOW", "MEDIUM", "HIGH"))
     chosen_level = thinking_level.upper()
     if chosen_level not in valid_levels:
-        chosen_level = "MEDIUM"
+        chosen_level = "LOW"
 
+    # Keep max_output_tokens=2048 so SDK never triggers slow continuation loops
     kwargs: dict = {
         "thinking_config": types.ThinkingConfig(thinking_level=chosen_level),
-        "max_output_tokens": 32768,
+        "max_output_tokens": 2048,
+        "temperature": 0.1,
+        "response_mime_type": "application/json" if json_mode else "text/plain",
     }
-
-    if json_schema is not None:
-        kwargs["response_mime_type"] = "application/json"
-        kwargs["response_schema"] = json_schema
-    else:
-        kwargs["response_mime_type"] = "text/plain"
 
     return types.GenerateContentConfig(**kwargs)
 
@@ -143,8 +137,8 @@ def _call_gemini_with_hydrogen_fallback(
     prompt: str,
     requested_model: str,
     logs: List[str],
-    thinking_level: str = "MEDIUM",
-    json_schema: Optional[type] = None,
+    thinking_level: str = "LOW",
+    json_mode: bool = True,
 ) -> Tuple[str, str, str]:
     requested_model = requested_model.strip().lower()
     if requested_model not in GEMINI_4_MODELS:
@@ -153,18 +147,17 @@ def _call_gemini_with_hydrogen_fallback(
     config = _build_config(
         requested_model,
         thinking_level=thinking_level,
-        json_schema=json_schema,
+        json_mode=json_mode,
     )
 
-    msg = "[AI] Sending request to selected model '%s' (thinking=%s, location=%s)..." % (
+    msg = "[AI] Sending request to '%s' (thinking=%s, timeout=25s)..." % (
         requested_model,
         thinking_level,
-        LOCATION,
     )
     logger.info(msg)
     logs.append(msg)
 
-    # 1. Try the exact requested Gemini 4 model first (Carbon, Neon, Argon, or Hydrogen)
+    # 1. Try the exact requested Gemini 4 model first
     try:
         text = _generate_single_model(requested_model, prompt, config, logs)
         ok_msg = "[AI] Model '%s' responded successfully." % requested_model
@@ -172,53 +165,46 @@ def _call_gemini_with_hydrogen_fallback(
         logs.append(ok_msg)
         return text, requested_model, ""
     except Exception as e:
-        warn_msg = "[AI] Model '%s' unavailable (%s: %s)." % (
+        warn_msg = "[AI] Model '%s' did not respond in time (%s)." % (
             requested_model,
             type(e).__name__,
-            str(e),
         )
         logger.warning(warn_msg)
         logs.append(warn_msg)
 
-    # 2. Honest Gemini 4 fallback chain (Carbon/Neon -> Argon -> Hydrogen)
-    fallback_candidates = []
-    if requested_model in ("gemini-4-carbon", "gemini-4-neon"):
-        fallback_candidates.append("gemini-4-argon")
+    # 2. Immediate fallback to default free model (gemini-4-hydrogen) so we never exceed Gunicorn timeout
     if requested_model != DEFAULT_FREE_MODEL:
-        fallback_candidates.append(DEFAULT_FREE_MODEL)
-
-    last_error: Optional[Exception] = None
-    for fb_model in fallback_candidates:
-        sw_msg = "[AI] Switching to fallback model '%s'..." % fb_model
+        sw_msg = "[AI] Switching to lower default model '%s'..." % DEFAULT_FREE_MODEL
         logger.warning(sw_msg)
         logs.append(sw_msg)
 
         fb_config = _build_config(
-            fb_model,
+            DEFAULT_FREE_MODEL,
             thinking_level="LOW",
-            json_schema=json_schema,
+            json_mode=json_mode,
         )
         try:
-            text = _generate_single_model(fb_model, prompt, fb_config, logs)
+            text = _generate_single_model(DEFAULT_FREE_MODEL, prompt, fb_config, logs)
             notice = (
-                "Model '%s' was unavailable on your GCP project/quota. Switched to '%s'."
-                % (requested_model, fb_model)
+                "Model '%s' did not return a response. Switched to lower default model '%s'."
+                % (requested_model, DEFAULT_FREE_MODEL)
             )
-            ok_fb = "[AI] Fallback model '%s' responded successfully." % fb_model
+            ok_fb = "[AI] Default model '%s' responded successfully." % DEFAULT_FREE_MODEL
             logger.info(ok_fb)
             logs.append(ok_fb)
-            return text, fb_model, notice
+            return text, DEFAULT_FREE_MODEL, notice
         except Exception as fb_err:
-            last_error = fb_err
-            err_fb = "[AI] Fallback model '%s' failed (%s: %s)." % (
-                fb_model,
+            err_fb = "[AI] Fallback '%s' also failed (%s)." % (
+                DEFAULT_FREE_MODEL,
                 type(fb_err).__name__,
-                str(fb_err),
             )
             logger.warning(err_fb)
             logs.append(err_fb)
+            raise RuntimeError(
+                "Neither '%s' nor '%s' responded in time." % (requested_model, DEFAULT_FREE_MODEL)
+            )
 
-    raise RuntimeError("All Gemini 4 models failed. Last error: " + str(last_error))
+    raise RuntimeError("Model '%s' did not respond in time." % requested_model)
 
 
 def analyze_stocks_with_gemini(
@@ -230,41 +216,45 @@ def analyze_stocks_with_gemini(
     if not candidates:
         return {}, model_name, ""
 
-    thinking_level = "LOW" if model_name == "gemini-4-carbon" else "MEDIUM"
+    # Trim payload to only essential fields so prompt is compact & fast
+    compact_candidates = [
+        {
+            "ticker": c["ticker"],
+            "price": c["price"],
+            "rvol": c["rvol"],
+            "momentum_pct": c["momentum_pct"],
+            "above_vwap": c["above_vwap"],
+            "rsi_14": c["rsi_14"],
+            "ema_bullish": c["ema_bullish"],
+            "pdh_breakout": c["pdh_breakout"],
+            "pdl_breakdown": c["pdl_breakdown"],
+            "atr_pct": c["atr_pct"],
+            "quant_score": c["quant_score"],
+            "headlines": c.get("headlines", []),
+        }
+        for c in candidates
+    ]
 
     prompt = (
         "You are an elite intraday & swing trading risk manager.\n"
-        "Overall Market Index Trend: " + json.dumps(market_trend) + "\n\n"
-        "Each stock below has exact Python-calculated technicals:\n"
-        "RVOL, Momentum %, Above VWAP, RSI 14, EMA 9 > EMA 20, PDH/PDL Breakout, "
-        "Support/Resistance, ATR%, Spread Liquidity, and News.\n\n"
+        "Market Index Trend: " + json.dumps(market_trend) + "\n\n"
         "Rules:\n"
-        "1. 'INTRADAY' (Same day): Needs strong RVOL (>=1.5x), Above VWAP (for BUY) or Below VWAP (for SHORT), EMA 9/20 alignment, and catalyst.\n"
-        "2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, EMA 9 > EMA 20, RSI between 50-70, and catalyst for 3.5%+ move.\n"
-        "3. 'AVOID': Anything with ~50% coin-flip odds, weak volume, or traps.\n"
-        "4. STRICT RULE: Only assign win_probability >= 75 to A+ high-conviction trades. Give <= 50 to average setups.\n"
-        "5. Keep 'reason' to 1 short plain-English sentence.\n\n"
-        "Return ONLY valid JSON matching this exact structure:\n"
-        "{\n"
-        '  "analyses": [\n'
-        "    {\n"
-        '      "ticker": "RELIANCE",\n'
-        '      "trade_style": "INTRADAY",\n'
-        '      "direction": "BUY",\n'
-        '      "win_probability": 78,\n'
-        '      "reason": "Strong 2.1x RVOL breakout above VWAP and PDH with bullish Nifty trend."\n'
-        "    }\n"
-        "  ]\n"
-        "}\n\n"
-        "Candidates Data:\n" + json.dumps(candidates)
+        "1. 'INTRADAY' (Same day): Needs RVOL >=1.5x, Above VWAP (BUY) or Below VWAP (SHORT), EMA alignment, and catalyst.\n"
+        "2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, ema_bullish=True, RSI 50-70, and catalyst.\n"
+        "3. 'AVOID': Coin-flip setups, weak volume, or traps.\n"
+        "4. STRICT RULE: Only assign win_probability >= 75 to A+ setups. Give <= 50 to average setups.\n"
+        "5. Keep 'reason' to 1 short sentence.\n\n"
+        "Return ONLY valid JSON matching:\n"
+        '{"analyses": [{"ticker": "RELIANCE", "trade_style": "INTRADAY", "direction": "BUY", "win_probability": 78, "reason": "Short reason."}]}\n\n'
+        "Candidates:\n" + json.dumps(compact_candidates)
     )
 
     text_resp, actual_model, switch_notice = _call_gemini_with_hydrogen_fallback(
         prompt=prompt,
         requested_model=model_name,
         logs=logs,
-        thinking_level=thinking_level,
-        json_schema=StockAnalysisBatch,
+        thinking_level="LOW",
+        json_mode=True,
     )
 
     raw_data = json.loads(text_resp)
@@ -272,14 +262,13 @@ def analyze_stocks_with_gemini(
 
     result: Dict[str, StockAnalysis] = {}
     for item in items:
-        raw_ticker = item.get("ticker") or ""
-        clean_ticker = raw_ticker.replace(".NS", "").strip()
+        raw_ticker = str(item.get("ticker") or "").replace(".NS", "").strip()
         raw_style = item.get("trade_style", "AVOID")
         raw_dir = item.get("direction", "AVOID")
-        raw_reason = item.get("reason") or "Technical & news evaluation"
+        raw_reason = str(item.get("reason") or "Technical & news evaluation")
 
         parsed = StockAnalysis(
-            ticker=clean_ticker,
+            ticker=raw_ticker,
             trade_style=raw_style if raw_style in ("INTRADAY", "DELIVERY_SWING", "AVOID") else "AVOID",
             direction=raw_dir if raw_dir in ("BUY", "SHORT", "AVOID") else "AVOID",
             win_probability=int(item.get("win_probability", 50)),
@@ -315,7 +304,7 @@ def ask_emergency_trade_advisor(
             requested_model=model_name,
             logs=chat_logs,
             thinking_level="LOW",
-            json_schema=None,
+            json_mode=False,
         )
         return {
             "answer": answer_text,
@@ -331,5 +320,5 @@ def ask_emergency_trade_advisor(
             "model_used": model_name,
             "notice": "",
             "logs": chat_logs,
-            "error": "AI Advisor is temporarily unavailable (%s). Please try again." % type(e).__name__,
+            "error": "AI Advisor timed out or is busy (%s). Please try again." % type(e).__name__,
         }
