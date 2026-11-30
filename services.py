@@ -13,10 +13,19 @@ logger = logging.getLogger("stockapp")
 
 CAPITAL_INR = 50000
 
+# High-trust Nifty 50 / Mega-Cap institutional leaders (get stability bonus, tighter spreads)
+CORE_LARGE_CAPS = {
+    "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "BHARTIARTL",
+    "LT", "ITC", "KOTAKBANK", "AXISBANK", "HINDUNILVR", "SUNPHARMA", "MARUTI",
+    "M&M", "TATAMOTORS", "BAJFINANCE", "HCLTECH", "NTPC", "TITAN", "ULTRACEMCO",
+    "NVDA", "META", "GOOGL", "AAPL", "MSFT", "AMZN", "TSLA", "AMD", "NFLX", "AVGO"
+}
+
+CIRCUIT_PRONE_TICKERS = {"SUZLON", "RVNL", "IRFC", "BDL", "GRSE", "COCHINSHIP", "MAZDOCK", "PAYTM"}
 
 WATCHLIST = {
     "IN": [
-        # Large Cap / Index Heavyweights
+        # Large Cap / Index Heavyweights (Deduplicated)
         "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS",
         "ICICIBANK.NS", "SBIN.NS", "BHARTIARTL.NS", "LT.NS",
         "ITC.NS", "KOTAKBANK.NS", "AXISBANK.NS", "HINDUNILVR.NS",
@@ -56,62 +65,45 @@ WATCHLIST = {
         "CUMMINSIND.NS", "POLYCAB.NS",
 
         # FMCG & Consumer
-        "ITC.NS", "NESTLEIND.NS", "BRITANNIA.NS",
-        "TITAN.NS", "ASIANPAINT.NS", "PIDILITIND.NS",
-        "TRENT.NS", "DMART.NS", "NYKAA.NS",
+        "NESTLEIND.NS", "BRITANNIA.NS", "TITAN.NS",
+        "ASIANPAINT.NS", "PIDILITIND.NS", "TRENT.NS",
+        "DMART.NS", "NYKAA.NS",
 
         # Telecom, Internet & New-Age
-        "BHARTIARTL.NS", "ETERNAL.NS", "SWIGGY.NS",
-        "PAYTM.NS", "INDUSTOWER.NS",
+        "ETERNAL.NS", "SWIGGY.NS", "PAYTM.NS", "INDUSTOWER.NS",
 
         # Chemicals & Specialty Materials
         "SRF.NS", "DEEPAKNTR.NS", "NAVINFLUOR.NS",
         "PIIND.NS", "ATUL.NS",
 
         # High-Momentum / Mid-Cap Candidates
-        "PERSISTENT.NS", "DIXON.NS", "VOLTAS.NS",
-        "CROMPTON.NS", "BSE.NS", "CDSL.NS",
-        "MCX.NS", "POLICYBZR.NS", "RVNL.NS",
-        "IRFC.NS", "IRCTC.NS", "SUZLON.NS",
+        "DIXON.NS", "VOLTAS.NS", "CROMPTON.NS",
+        "BSE.NS", "CDSL.NS", "MCX.NS",
+        "POLICYBZR.NS", "RVNL.NS", "IRFC.NS",
+        "IRCTC.NS", "SUZLON.NS",
     ],
 
     "US": [
-        # Mega-Cap Technology
         "NVDA", "META", "GOOGL", "AAPL", "MSFT",
         "AMZN", "TSLA", "AMD", "NFLX", "AVGO",
         "ORCL", "CRM", "ADBE", "CSCO", "QCOM",
-
-        # AI, Semiconductors & Infrastructure
         "PLTR", "ARM", "MU", "SMCI", "ANET",
         "TSM", "ASML", "INTC", "MRVL", "SNPS",
         "CDNS", "AMAT", "LRCX", "KLAC",
-
-        # Cloud & Software
         "NOW", "PANW", "CRWD", "SNOW", "DDOG",
         "NET", "MDB", "SHOP", "UBER", "APP",
-
-        # Financials
         "JPM", "BAC", "GS", "MS", "V",
         "MA", "AXP", "COIN", "HOOD",
-
-        # Consumer & Retail
         "WMT", "COST", "HD", "MCD", "NKE",
         "DIS", "ABNB", "BKNG", "SBUX",
-
-        # Healthcare & Pharma
         "LLY", "NVO", "JNJ", "ABBV", "MRK",
         "UNH", "ISRG", "AMGN",
-
-        # Energy & Industrials
         "XOM", "CVX", "CAT", "GE", "GEV",
         "BA", "RTX", "LMT", "DE", "ETN",
-
-        # High-Momentum / Growth
-        "PLTR", "MSTR", "RBLX", "HOOD", "IONQ",
-        "RKLB", "ASTS", "SOFI", "RIVN", "LCID",
+        "MSTR", "RBLX", "IONQ", "RKLB",
+        "ASTS", "SOFI", "RIVN", "LCID",
     ],
 }
-
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -152,27 +144,49 @@ def calculate_groww_charges(entry_price: float, target_price: float, qty: int, m
     }
 
 
-def fetch_ohlcv_direct(ticker: str) -> pd.DataFrame:
-    url = "https://query2.finance.yahoo.com/v8/finance/chart/" + ticker + "?range=2mo&interval=1d"
+def fetch_ohlcv_with_live_meta(ticker: str) -> tuple[pd.DataFrame, dict]:
+    """
+    Fetches 2-month daily candles PLUS Yahoo's live 'meta' object (which contains
+    the exact real-time regularMarketPrice so we NEVER use yesterday's stale price).
+    """
+    encoded_ticker = urllib.parse.quote(ticker, safe=".")
+    # Cache-busting timestamp ensures Yahoo never serves cached yesterday JSON
+    ts = int(time.time())
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?range=2mo&interval=1d&_={ts}"
     resp = SESSION.get(url, timeout=8)
     resp.raise_for_status()
-    quote = resp.json()["chart"]["result"][0]["indicators"]["quote"][0]
-    return pd.DataFrame({
+    result = resp.json()["chart"]["result"][0]
+    meta = result.get("meta", {})
+    quote = result["indicators"]["quote"][0]
+
+    df = pd.DataFrame({
         "Open": quote["open"],
         "High": quote["high"],
         "Low": quote["low"],
         "Close": quote["close"],
         "Volume": quote["volume"],
-    }).dropna()
+    }).dropna(subset=["Close", "High", "Low"])
+    df["Volume"] = df["Volume"].fillna(0)
+
+    # Override the last row's Close with live regularMarketPrice if market is active
+    live_price = meta.get("regularMarketPrice")
+    if live_price and len(df) > 0:
+        df.iloc[-1, df.columns.get_loc("Close")] = float(live_price)
+        if float(live_price) > float(df["High"].iloc[-1]):
+            df.iloc[-1, df.columns.get_loc("High")] = float(live_price)
+        if float(live_price) < float(df["Low"].iloc[-1]):
+            df.iloc[-1, df.columns.get_loc("Low")] = float(live_price)
+
+    return df, meta
 
 
 def fetch_market_trend(market: str) -> dict:
     idx_ticker = "^NSEI" if market == "IN" else "^IXIC"
     idx_name = "NIFTY 50" if market == "IN" else "NASDAQ"
     try:
-        df = fetch_ohlcv_direct(idx_ticker)
-        curr = float(df["Close"].iloc[-1])
-        prev = float(df["Close"].iloc[-2])
+        df, meta = fetch_ohlcv_with_live_meta(idx_ticker)
+        curr = float(meta.get("regularMarketPrice") or df["Close"].iloc[-1])
+        prev = float(meta.get("chartPreviousClose") or df["Close"].iloc[-2])
         ema9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
         chg_pct = ((curr - prev) / prev) * 100
         trend = "BULLISH" if (curr > ema9 and chg_pct >= -0.2) else "BEARISH"
@@ -214,23 +228,33 @@ def compute_rsi_14(series: pd.Series) -> float:
     return round(100 - (100 / (1 + rs)), 1)
 
 
-def compute_single_stock_metrics(ticker: str, market: str) -> Optional[Dict]:
-    df = fetch_ohlcv_direct(ticker)
+def compute_single_stock_metrics(ticker: str, market: str, market_trend_dir: str = "NEUTRAL") -> Optional[Dict]:
+    df, meta = fetch_ohlcv_with_live_meta(ticker)
     if len(df) < 22:
         return None
 
-    curr_open = float(df["Open"].iloc[-1])
-    curr_price = float(df["Close"].iloc[-1])
+    clean_ticker = ticker.replace(".NS", "")
+
+    # Exact Live Price & Previous Close from Yahoo Meta
+    curr_price = float(meta.get("regularMarketPrice") or df["Close"].iloc[-1])
+    prev_close = float(meta.get("chartPreviousClose") or df["Close"].iloc[-2])
+    curr_open = float(df["Open"].iloc[-1]) or prev_close
+
+    # Previous Day High (PDH) & Low (PDL) from completed yesterday candle
     pdh = float(df["High"].iloc[-2])
     pdl = float(df["Low"].iloc[-2])
     pdh_breakout = curr_price > pdh
     pdl_breakdown = curr_price < pdl
-    momentum_pct = ((curr_price - curr_open) / curr_open) * 100
 
+    momentum_pct = ((curr_price - curr_open) / curr_open) * 100
+    day_change_pct = ((curr_price - prev_close) / prev_close) * 100
+
+    # Live Volume & RVOL
     avg_vol = float(df["Volume"].iloc[-15:-1].mean())
-    curr_vol = float(df["Volume"].iloc[-1])
+    curr_vol = float(meta.get("regularMarketVolume") or df["Volume"].iloc[-1])
     rvol = curr_vol / avg_vol if avg_vol > 0 else 1.0
 
+    # VWAP (Anchored 5-day volume-weighted average price)
     typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
     vol_5d = df["Volume"].tail(5).sum()
     vwap = float((typical_price * df["Volume"]).tail(5).sum() / vol_5d) if vol_5d > 0 else curr_price
@@ -252,36 +276,78 @@ def compute_single_stock_metrics(ticker: str, market: str) -> Optional[Dict]:
     atr_val = float(tr.tail(14).mean())
     atr_pct = (atr_val / curr_price) * 100
 
-    turnover_cr = (curr_price * curr_vol) / 1e7 if market == "IN" else (curr_price * curr_vol) / 1e6
-    spread_quality = "NARROW" if turnover_cr >= 25 else "WIDE"
+    turnover_unit = (curr_price * curr_vol) / 1e7 if market == "IN" else (curr_price * curr_vol) / 1e6
+    spread_quality = "NARROW" if (turnover_unit >= 35 or clean_ticker in CORE_LARGE_CAPS) else "WIDE"
 
-    score = 0
+    dist_to_res_pct = ((resistance - curr_price) / curr_price) * 100
+    has_upside_room = (dist_to_res_pct >= 1.0) or (curr_price >= resistance and rvol >= 1.3)
+
+    # --- BALANCED SCORING (Fair to both Large-Caps like SUNPHARMA/ICICIBANK and Mid-Caps) ---
+    vol_score = 0
     if rvol >= 2.0:
-        score += 25
-    elif rvol >= 1.5:
-        score += 18
-    elif rvol >= 1.1:
-        score += 8
-    if above_vwap:
-        score += 15
-    if ema_bullish:
-        score += 15
-    if 50 <= rsi_14 <= 70:
-        score += 15
-    if pdh_breakout:
-        score += 12
-    if momentum_pct > 0.3:
-        score += 8
-    if atr_pct >= 1.8:
-        score += 5
+        vol_score += 22
+    elif rvol >= 1.4:
+        vol_score += 17
+    elif rvol >= 1.0:
+        vol_score += 10
+
+    # Institutional Large-Cap Quality Bonus (prevents volatile mid-caps from crowding out Nifty 50 leaders)
+    if clean_ticker in CORE_LARGE_CAPS:
+        vol_score += 8
+
+    if atr_pct >= 1.2:
+        vol_score += 5
     if spread_quality == "NARROW":
-        score += 5
+        vol_score += 5
+    else:
+        vol_score -= 12
+
+    # Bullish Setup Score
+    bull_score = vol_score
+    if above_vwap:
+        bull_score += 15
+    if ema_bullish:
+        bull_score += 15
+    if 50 <= rsi_14 <= 70:
+        bull_score += 15
+    if pdh_breakout:
+        bull_score += 12
+    if 0.25 <= momentum_pct <= 4.5:
+        bull_score += 8
+    if has_upside_room:
+        bull_score += 5
+    if market_trend_dir == "BULLISH":
+        bull_score += 5
+
+    # Bearish Setup Score (For Intraday SHORT)
+    bear_score = vol_score
+    if not above_vwap:
+        bear_score += 15
+    if not ema_bullish:
+        bear_score += 15
+    if 30 <= rsi_14 <= 48:
+        bear_score += 15
+    if pdl_breakdown:
+        bear_score += 12
+    if -4.5 <= momentum_pct <= -0.25:
+        bear_score += 8
+    if market_trend_dir == "BEARISH":
+        bear_score += 5
+
+    score = max(bull_score, bear_score)
+
+    # Circuit / Overextension Penalty
+    max_safe_move = 4.2 if clean_ticker in CIRCUIT_PRONE_TICKERS else 6.5
+    is_overextended = abs(day_change_pct) > max_safe_move or rsi_14 > 76 or rsi_14 < 24
+    if is_overextended:
+        score -= 25
 
     return {
-        "ticker": ticker.replace(".NS", ""),
+        "ticker": clean_ticker,
         "price": round(curr_price, 2),
         "rvol": round(rvol, 2),
         "momentum_pct": round(momentum_pct, 2),
+        "day_change_pct": round(day_change_pct, 2),
         "vwap": round(vwap, 2),
         "above_vwap": above_vwap,
         "rsi_14": rsi_14,
@@ -294,10 +360,12 @@ def compute_single_stock_metrics(ticker: str, market: str) -> Optional[Dict]:
         "pdl_breakdown": pdl_breakdown,
         "support": round(support, 2),
         "resistance": round(resistance, 2),
+        "has_upside_room": has_upside_room,
+        "is_overextended": is_overextended,
         "atr_val": round(atr_val, 2),
         "atr_pct": round(atr_pct, 2),
         "spread_quality": spread_quality,
-        "quant_score": min(95, score),
+        "quant_score": max(10, min(95, score)),
     }
 
 
@@ -309,11 +377,12 @@ def run_intraday_screener(
     start_ts = time.time()
     logs: List[str] = []
 
-    tickers = WATCHLIST.get(market, WATCHLIST["IN"])
+    raw_tickers = WATCHLIST.get(market, WATCHLIST["IN"])
+    tickers = list(dict.fromkeys(raw_tickers))
     currency = "₹" if market == "IN" else "$"
     capital = CAPITAL_INR if market == "IN" else 2000
 
-    init_msg = "[START] Scanning %d stocks for market='%s' with requested model='%s'." % (
+    init_msg = "[START] Scanning %d unique stocks for market='%s' with requested model='%s'." % (
         len(tickers),
         market,
         model_name,
@@ -334,7 +403,7 @@ def run_intraday_screener(
     quant_list = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         future_to_ticker = {
-            pool.submit(compute_single_stock_metrics, ticker, market): ticker
+            pool.submit(compute_single_stock_metrics, ticker, market, market_trend["trend"]): ticker
             for ticker in tickers
         }
         for fut in as_completed(future_to_ticker):
@@ -350,7 +419,7 @@ def run_intraday_screener(
 
     quant_list = sorted(quant_list, key=lambda x: x["quant_score"], reverse=True)[:top_n]
     top_tickers_str = ", ".join(
-        ["%s(%s)" % (x["ticker"], x["quant_score"]) for x in quant_list]
+        ["%s(%s @ %s)" % (x["ticker"], x["quant_score"], x["price"]) for x in quant_list]
     )
     q_msg = "[QUANT] Top %d stocks ranked by 12 parameters: %s" % (
         len(quant_list),
@@ -400,17 +469,24 @@ def run_intraday_screener(
                 ai.reason,
             )
         else:
-            if item["quant_score"] >= 75 and item["rvol"] >= 1.5:
+            if item["quant_score"] >= 75 and item["rvol"] >= 1.3 and not item["is_overextended"]:
                 style, direction, win_prob = (
                     "INTRADAY",
                     ("BUY" if item["above_vwap"] else "SHORT"),
                     item["quant_score"],
                 )
-            elif item["quant_score"] >= 75 and item["ema_bullish"] and 50 <= item["rsi_14"] <= 70:
+            elif item["quant_score"] >= 75 and item["ema_bullish"] and 50 <= item["rsi_14"] <= 70 and not item["is_overextended"]:
                 style, direction, win_prob = "DELIVERY_SWING", "BUY", item["quant_score"]
             else:
                 style, direction, win_prob = "AVOID", "AVOID", min(55, item["quant_score"])
             reason = item["headlines"][0] if item["headlines"] else "Quantitative technical score"
+
+        if item["spread_quality"] == "WIDE":
+            style, direction, win_prob = "AVOID", "AVOID", min(50, win_prob)
+            reason = "Skipped: Low liquidity / wide bid-ask spread risk."
+        elif item["is_overextended"]:
+            style, direction, win_prob = "AVOID", "AVOID", min(50, win_prob)
+            reason = f"Skipped: Overextended ({item['day_change_pct']}% today, RSI {item['rsi_14']}) — circuit/reversal risk."
 
         if style == "DELIVERY_SWING" and direction != "BUY":
             style = "AVOID"
@@ -473,7 +549,7 @@ def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
     upper_q = question.upper()
     live_context = {"market": market}
 
-    all_tickers = WATCHLIST["IN"] + WATCHLIST["US"]
+    all_tickers = list(dict.fromkeys(WATCHLIST["IN"] + WATCHLIST["US"]))
     for t in all_tickers:
         clean = t.replace(".NS", "")
         pattern = r"\b" + re.escape(clean) + r"\b"
