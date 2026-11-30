@@ -1,6 +1,8 @@
+import re
 import time
 import logging
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import feedparser
 import pandas as pd
@@ -14,18 +16,21 @@ WATCHLIST = {
     "IN": [
         "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
         "SBIN.NS", "TATAMOTORS.NS", "BAJFINANCE.NS", "LT.NS", "AXISBANK.NS",
-        "SUNPHARMA.NS", "MARUTI.NS", "ZOMATO.NS", "TRENT.NS", "HAL.NS"
+        "SUNPHARMA.NS", "MARUTI.NS", "ZOMATO.NS", "TRENT.NS", "HAL.NS",
     ],
     "US": [
         "NVDA", "META", "GOOGL", "AAPL", "MSFT",
-        "AMZN", "TSLA", "AMD", "NFLX", "PLTR"
-    ]
+        "AMZN", "TSLA", "AMD", "NFLX", "PLTR",
+    ],
 }
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
 })
 
 
@@ -64,8 +69,11 @@ def fetch_ohlcv_direct(ticker: str) -> pd.DataFrame:
     resp.raise_for_status()
     quote = resp.json()["chart"]["result"][0]["indicators"]["quote"][0]
     return pd.DataFrame({
-        "Open": quote["open"], "High": quote["high"],
-        "Low": quote["low"], "Close": quote["close"], "Volume": quote["volume"]
+        "Open": quote["open"],
+        "High": quote["high"],
+        "Low": quote["low"],
+        "Close": quote["close"],
+        "Volume": quote["volume"],
     }).dropna()
 
 
@@ -79,7 +87,12 @@ def fetch_market_trend(market: str) -> dict:
         ema9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
         chg_pct = ((curr - prev) / prev) * 100
         trend = "BULLISH" if (curr > ema9 and chg_pct >= -0.2) else "BEARISH"
-        return {"index": idx_name, "trend": trend, "change_pct": round(chg_pct, 2), "level": round(curr, 2)}
+        return {
+            "index": idx_name,
+            "trend": trend,
+            "change_pct": round(chg_pct, 2),
+            "level": round(curr, 2),
+        }
     except Exception:
         return {"index": idx_name, "trend": "NEUTRAL", "change_pct": 0.0, "level": 0.0}
 
@@ -89,14 +102,18 @@ def fetch_free_news(ticker: str, market: str) -> list[str]:
     query = f"{clean_name} stock NSE" if market == "IN" else f"{clean_name} stock"
     encoded = urllib.parse.quote(query)
     rss_url = f"https://news.google.com/rss/search?q={encoded}+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
-    feed = feedparser.parse(rss_url)
-    return [entry.title for entry in feed.entries[:3]]
+    try:
+        resp = SESSION.get(rss_url, timeout=5)
+        feed = feedparser.parse(resp.content)
+        return [entry.title for entry in feed.entries[:3]]
+    except Exception:
+        return []
 
 
 def compute_rsi_14(series: pd.Series) -> float:
     delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     last_loss = float(loss.iloc[-1])
     if last_loss == 0:
         return 100.0
@@ -137,7 +154,7 @@ def compute_single_stock_metrics(ticker: str, market: str) -> dict | None:
     tr = pd.concat([
         df["High"] - df["Low"],
         (df["High"] - df["Close"].shift()).abs(),
-        (df["Low"] - df["Close"].shift()).abs()
+        (df["Low"] - df["Close"].shift()).abs(),
     ], axis=1).max(axis=1)
     atr_val = float(tr.tail(14).mean())
     atr_pct = (atr_val / curr_price) * 100
@@ -146,16 +163,26 @@ def compute_single_stock_metrics(ticker: str, market: str) -> dict | None:
     spread_quality = "NARROW" if turnover_cr >= 25 else "WIDE"
 
     score = 0
-    if rvol >= 2.0: score += 25
-    elif rvol >= 1.5: score += 18
-    elif rvol >= 1.1: score += 8
-    if above_vwap: score += 15
-    if ema_bullish: score += 15
-    if 50 <= rsi_14 <= 70: score += 15
-    if pdh_breakout: score += 12
-    if momentum_pct > 0.3: score += 8
-    if atr_pct >= 1.8: score += 5
-    if spread_quality == "NARROW": score += 5
+    if rvol >= 2.0:
+        score += 25
+    elif rvol >= 1.5:
+        score += 18
+    elif rvol >= 1.1:
+        score += 8
+    if above_vwap:
+        score += 15
+    if ema_bullish:
+        score += 15
+    if 50 <= rsi_14 <= 70:
+        score += 15
+    if pdh_breakout:
+        score += 12
+    if momentum_pct > 0.3:
+        score += 8
+    if atr_pct >= 1.8:
+        score += 5
+    if spread_quality == "NARROW":
+        score += 5
 
     return {
         "ticker": ticker.replace(".NS", ""),
@@ -177,11 +204,15 @@ def compute_single_stock_metrics(ticker: str, market: str) -> dict | None:
         "atr_val": round(atr_val, 2),
         "atr_pct": round(atr_pct, 2),
         "spread_quality": spread_quality,
-        "quant_score": min(95, score)
+        "quant_score": min(95, score),
     }
 
 
-def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon", top_n: int = 12) -> dict:
+def run_intraday_screener(
+    market: str = "IN",
+    model_name: str = "gemini-4-argon",
+    top_n: int = 12,
+) -> dict:
     start_ts = time.time()
     logs: list[str] = []
 
@@ -189,25 +220,35 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
     currency = "₹" if market == "IN" else "$"
     capital = CAPITAL_INR if market == "IN" else 2000
 
-    init_msg = f"[START] Scanning {len(tickers)} stocks for market='{market}' with requested model='{model_name}'."
+    init_msg = f"[START] Scanning {len(tickers)} stocks for market='{market}' with requested model='{}'."
     logger.info(init_msg)
     logs.append(init_msg)
 
     market_trend = fetch_market_trend(market)
-    trend_msg = f"[INDEX] {market_trend['index']} is {market_trend['trend']} ({market_trend['change_pct']}%) at {market_trend['level']}."
+    trend_msg = (
+        f"[INDEX] {market_trend['index']} is {market_trend['trend']} "
+        f"({market_trend['change_pct']}%) at {market_trend['level']}."
+    )
     logger.info(trend_msg)
     logs.append(trend_msg)
 
+    # Parallel fetch of OHLCV technicals across all watchlist tickers
     quant_list = []
-    for ticker in tickers:
-        try:
-            metrics = compute_single_stock_metrics(ticker, market)
-            if metrics:
-                quant_list.append(metrics)
-        except Exception as e:
-            err_m = f"[DATA] Skipped {ticker} ({type(e).__name__})"
-            logger.warning(err_m)
-            logs.append(err_m)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        future_to_ticker = {
+            pool.submit(compute_single_stock_metrics, ticker, market): ticker
+            for ticker in tickers
+        }
+        for fut in as_completed(future_to_ticker):
+            tkr = future_to_ticker[fut]
+            try:
+                metrics = fut.result()
+                if metrics:
+                    quant_list.append(metrics)
+            except Exception as e:
+                err_m = f"[DATA] Skipped {tkr} ({type(e).__name__})"
+                logger.warning(err_m)
+                logs.append(err_m)
 
     quant_list = sorted(quant_list, key=lambda x: x["quant_score"], reverse=True)[:top_n]
     top_tickers_str = ", ".join([f"{x['ticker']}({x['quant_score']})" for x in quant_list])
@@ -215,8 +256,19 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
     logger.info(q_msg)
     logs.append(q_msg)
 
-    for item in quant_list:
-        item["headlines"] = fetch_free_news(item["ticker"], market)
+    # Parallel fetch of Google News RSS headlines for top candidates
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        future_to_item = {
+            pool.submit(fetch_free_news, item["ticker"], market): item
+            for item in quant_list
+        }
+        for fut in as_completed(future_to_item):
+            item = future_to_item[fut]
+            try:
+                item["headlines"] = fut.result()
+            except Exception:
+                item["headlines"] = []
+
     logs.append(f"[NEWS] Fetched 24-48h Google RSS headlines for top {len(quant_list)} candidates.")
 
     ai_error = ""
@@ -237,10 +289,19 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
     for item in quant_list:
         ai = ai_map.get(item["ticker"])
         if ai:
-            style, direction, win_prob, reason = ai.trade_style, ai.direction, ai.win_probability, ai.reason
+            style, direction, win_prob, reason = (
+                ai.trade_style,
+                ai.direction,
+                ai.win_probability,
+                ai.reason,
+            )
         else:
             if item["quant_score"] >= 75 and item["rvol"] >= 1.5:
-                style, direction, win_prob = "INTRADAY", ("BUY" if item["above_vwap"] else "SHORT"), item["quant_score"]
+                style, direction, win_prob = (
+                    "INTRADAY",
+                    ("BUY" if item["above_vwap"] else "SHORT"),
+                    item["quant_score"],
+                )
             elif item["quant_score"] >= 75 and item["ema_bullish"] and 50 <= item["rsi_14"] <= 70:
                 style, direction, win_prob = "DELIVERY_SWING", "BUY", item["quant_score"]
             else:
@@ -265,8 +326,13 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
 
         pnl = calculate_groww_charges(price, target_price, qty, mode=style)
         item.update({
-            "style": style, "direction": direction, "win_prob": win_prob,
-            "reason": reason, "target_price": target_price, "sl_price": sl_price, **pnl
+            "style": style,
+            "direction": direction,
+            "win_prob": win_prob,
+            "reason": reason,
+            "target_price": target_price,
+            "sl_price": sl_price,
+            **pnl,
         })
 
         if win_prob >= 75 and style == "INTRADAY" and direction in ("BUY", "SHORT") and item["net_profit"] > 0:
@@ -279,7 +345,8 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
 
     elapsed = round(time.time() - start_ts, 2)
     fin_msg = (
-        f"[DONE] Scan finished in {elapsed}s | Intraday(>=75%): {len(intraday_picks)} | "
+        f"[DONE] Scan finished in {elapsed}s (model='{}') | "
+        f"Intraday(>=75%): {len(intraday_picks)} | "
         f"Delivery(>=75%): {len(delivery_picks)} | Avoid/Wait: {len(avoid_list)}"
     )
     logger.info(fin_msg)
@@ -295,7 +362,7 @@ def run_intraday_screener(market: str = "IN", model_name: str = "gemini-4-argon"
         "model_used": actual_model,
         "switch_notice": switch_notice,
         "ai_error": ai_error,
-        "logs": logs
+        "logs": logs,
     }
 
 
@@ -306,7 +373,8 @@ def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
     all_tickers = WATCHLIST["IN"] + WATCHLIST["US"]
     for t in all_tickers:
         clean = t.replace(".NS", "")
-        if clean in upper_q:
+        # Word-boundary match prevents short tickers like 'LT' or 'HAL' from matching ordinary words
+        if re.search(rf"\b{re.escape(clean)}\b", upper_q):
             try:
                 mkt = "IN" if t.endswith(".NS") else "US"
                 live_context[clean] = compute_single_stock_metrics(t, mkt)
