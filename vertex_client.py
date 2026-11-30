@@ -1,4 +1,3 @@
-import os
 import json
 import logging
 import urllib.request
@@ -51,19 +50,18 @@ def _create_vertex_client() -> genai.Client:
     else:
         base_url = "https://" + LOCATION + "-aiplatform.googleapis.com"
 
-    # 25,000 ms (25s) hard timeout per model call so Gunicorn NEVER times out!
     return genai.Client(
         vertexai=True,
         project=PROJECT_ID,
         location=LOCATION,
-        http_options=types.HttpOptions(base_url=base_url, timeout=25000),
+        http_options=types.HttpOptions(base_url=base_url, timeout=35000),
     )
 
 
 client = _create_vertex_client()
 
 api_key_client: Optional[genai.Client] = (
-    genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=25000))
+    genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=35000))
     if GEMINI_API_KEY
     else None
 )
@@ -88,15 +86,45 @@ def _build_config(
     if chosen_level not in valid_levels:
         chosen_level = "LOW"
 
-    # Keep max_output_tokens=2048 so SDK never triggers slow continuation loops
+    # 8192 gives plenty of room for thinking + full JSON without triggering continuation hangs
     kwargs: dict = {
         "thinking_config": types.ThinkingConfig(thinking_level=chosen_level),
-        "max_output_tokens": 2048,
+        "max_output_tokens": 8192,
         "temperature": 0.1,
         "response_mime_type": "application/json" if json_mode else "text/plain",
     }
 
     return types.GenerateContentConfig(**kwargs)
+
+
+def _safe_parse_json_list(text_resp: str) -> List[dict]:
+    """
+    Safely parses Gemini JSON output. Even if output was truncated mid-string,
+    extracts all valid {...} stock objects so JSONDecodeError NEVER happens.
+    """
+    cleaned = text_resp.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+
+    try:
+        raw_data = json.loads(cleaned)
+        if isinstance(raw_data, dict):
+            return raw_data.get("analyses", [])
+        if isinstance(raw_data, list):
+            return raw_data
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback: salvage every complete {...} stock object using regex
+    salvaged = []
+    for match in re.finditer(r"\{[^{}]+\}", cleaned):
+        try:
+            obj = json.loads(match.group(0))
+            if "ticker" in obj:
+                salvaged.append(obj)
+        except Exception:
+            continue
+    return salvaged
 
 
 def _generate_single_model(
@@ -150,14 +178,13 @@ def _call_gemini_with_hydrogen_fallback(
         json_mode=json_mode,
     )
 
-    msg = "[AI] Sending request to '%s' (thinking=%s, timeout=25s)..." % (
+    msg = "[AI] Sending request to '%s' (thinking=%s)..." % (
         requested_model,
         thinking_level,
     )
     logger.info(msg)
     logs.append(msg)
 
-    # 1. Try the exact requested Gemini 4 model first
     try:
         text = _generate_single_model(requested_model, prompt, config, logs)
         ok_msg = "[AI] Model '%s' responded successfully." % requested_model
@@ -165,14 +192,13 @@ def _call_gemini_with_hydrogen_fallback(
         logs.append(ok_msg)
         return text, requested_model, ""
     except Exception as e:
-        warn_msg = "[AI] Model '%s' did not respond in time (%s)." % (
+        warn_msg = "[AI] Model '%s' unavailable (%s)." % (
             requested_model,
             type(e).__name__,
         )
         logger.warning(warn_msg)
         logs.append(warn_msg)
 
-    # 2. Immediate fallback to default free model (gemini-4-hydrogen) so we never exceed Gunicorn timeout
     if requested_model != DEFAULT_FREE_MODEL:
         sw_msg = "[AI] Switching to lower default model '%s'..." % DEFAULT_FREE_MODEL
         logger.warning(sw_msg)
@@ -216,7 +242,6 @@ def analyze_stocks_with_gemini(
     if not candidates:
         return {}, model_name, ""
 
-    # Trim payload to only essential fields so prompt is compact & fast
     compact_candidates = [
         {
             "ticker": c["ticker"],
@@ -243,7 +268,7 @@ def analyze_stocks_with_gemini(
         "2. 'DELIVERY_SWING' (Hold 2-3 days): MUST be direction='BUY' ONLY, ema_bullish=True, RSI 50-70, and catalyst.\n"
         "3. 'AVOID': Coin-flip setups, weak volume, or traps.\n"
         "4. STRICT RULE: Only assign win_probability >= 75 to A+ setups. Give <= 50 to average setups.\n"
-        "5. Keep 'reason' to 1 short sentence.\n\n"
+        "5. Keep 'reason' under 15 words (plain text, no quotes inside reason).\n\n"
         "Return ONLY valid JSON matching:\n"
         '{"analyses": [{"ticker": "RELIANCE", "trade_style": "INTRADAY", "direction": "BUY", "win_probability": 78, "reason": "Short reason."}]}\n\n'
         "Candidates:\n" + json.dumps(compact_candidates)
@@ -257,12 +282,13 @@ def analyze_stocks_with_gemini(
         json_mode=True,
     )
 
-    raw_data = json.loads(text_resp)
-    items = raw_data.get("analyses", raw_data) if isinstance(raw_data, dict) else raw_data
+    items = _safe_parse_json_list(text_resp)
 
     result: Dict[str, StockAnalysis] = {}
     for item in items:
         raw_ticker = str(item.get("ticker") or "").replace(".NS", "").strip()
+        if not raw_ticker:
+            continue
         raw_style = item.get("trade_style", "AVOID")
         raw_dir = item.get("direction", "AVOID")
         raw_reason = str(item.get("reason") or "Technical & news evaluation")
