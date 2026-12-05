@@ -1,23 +1,45 @@
+"""
+Stock screener service.
+
+Important:
+- setup_score / win_prob is a rule-based ranking score, NOT a calibrated win probability.
+- Intraday decisions require valid same-session 5-minute data.
+- Stocks that do not qualify for execution remain visible in watchlist/others.
+- Validate all thresholds with historical and paper-trading results before using real capital.
+"""
+import logging
 import re
 import time
-import logging
 import urllib.parse
-from datetime import datetime, timezone, timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
-import requests
+from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import feedparser
 import pandas as pd
+import requests
+
 from vertex_client import analyze_stocks_with_gemini, ask_emergency_trade_advisor
 
 logger = logging.getLogger("stockapp")
 
-# --- CALIBRATED RISK & CAPITAL SETTINGS ---
-CAPITAL_INR = 50000            # Max capital per trade
-MAX_RISK_PER_TRADE_INR = 450   # Capped max loss if Stop-Loss hits (~₹450 max loss vs ~₹600-₹900 target)
+CAPITAL_INR = 50000
+MAX_RISK_PER_TRADE_INR = 450
 MAX_RISK_PER_TRADE_USD = 30
 
-CIRCUIT_PRONE_TICKERS = {"SUZLON", "RVNL", "IRFC", "BDL", "GRSE", "COCHINSHIP", "MAZDOCK", "PAYTM"}
+# These are screening parameters, not universal trading truths.
+MIN_TURNOVER_CRORE_IN = 12.0
+MIN_TURNOVER_MILLION_US = 8.0
+MIN_INTRADAY_RVOL = 1.20
+MIN_EXECUTION_SCORE = 75
+WATCHLIST_SCORE = 60
+MAX_STAGE2_CANDIDATES = 30
+
+CIRCUIT_PRONE_TICKERS = {
+    "SUZLON", "RVNL", "IRFC", "BDL", "GRSE", "COCHINSHIP",
+    "MAZDOCK", "PAYTM",
+}
 
 WATCHLIST = {
     "IN": [
@@ -86,35 +108,36 @@ HEADERS = {
 }
 
 
+def _market_timezone(market: str) -> ZoneInfo:
+    return ZoneInfo("Asia/Kolkata" if market == "IN" else "America/New_York")
+
+
 def _get_market_day_fraction(market: str) -> float:
-    """
-    Calculates what fraction (0.12 to 1.0) of the trading day has elapsed right now
-    so morning RVOL is compared against morning volume, not a full 6-hour day!
-    """
-    now_utc = datetime.now(timezone.utc)
-    if market == "IN":
-        ist = now_utc + timedelta(hours=5, minutes=30)
-        if ist.weekday() >= 5:
-            return 1.0
-        mins = (ist.hour * 60 + ist.minute) - (9 * 60 + 15)
-        if 0 < mins < 375:
-            return max(0.12, mins / 375.0)
-        return 1.0
-    else:
-        est = now_utc - timedelta(hours=4)
-        if est.weekday() >= 5:
-            return 1.0
-        mins = (est.hour * 60 + est.minute) - (9 * 60 + 30)
-        if 0 < mins < 390:
-            return max(0.12, mins / 390.0)
+    """Approximate fraction of the regular session elapsed; handles US DST."""
+    now = datetime.now(_market_timezone(market))
+    if now.weekday() >= 5:
         return 1.0
 
+    start_minute = 9 * 60 + (15 if market == "IN" else 30)
+    session_minutes = 375 if market == "IN" else 390
+    elapsed = now.hour * 60 + now.minute - start_minute
+    if elapsed <= 0:
+        return 0.12
+    if elapsed >= session_minutes:
+        return 1.0
+    return max(0.12, min(1.0, elapsed / session_minutes))
 
-def calculate_groww_charges(entry_price: float, target_price: float, qty: int, mode: str) -> dict:
+
+def calculate_groww_charges(
+    entry_price: float, target_price: float, qty: int, mode: str
+) -> dict:
+    """Approximate India charges. Verify against the broker contract note."""
+    if qty <= 0:
+        return {"qty": 0, "total_charges": 0.0, "net_profit": 0.0}
+
     buy_val = entry_price * qty
     sell_val = target_price * qty
     turnover = buy_val + sell_val
-
     brok_buy = min(20.0, buy_val * 0.001)
     brok_sell = min(20.0, sell_val * 0.001)
     brokerage = brok_buy + brok_sell
@@ -129,7 +152,6 @@ def calculate_groww_charges(entry_price: float, target_price: float, qty: int, m
     exchange_charge = turnover * 0.0000307
     sebi_charge = turnover * 0.000001
     gst = 0.18 * (brokerage + exchange_charge + sebi_charge)
-
     total_charges = brokerage + stt + exchange_charge + sebi_charge + stamp_duty + gst
     gross_profit = abs(target_price - entry_price) * qty
     return {
@@ -141,126 +163,143 @@ def calculate_groww_charges(entry_price: float, target_price: float, qty: int, m
 
 def _yahoo_chart_request(ticker: str, range_str: str, interval: str) -> dict:
     encoded = urllib.parse.quote(ticker, safe=".")
-    ts = int(time.time())
-    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded}?range={range_str}&interval={interval}&_={ts}"
-    resp = requests.get(url, headers=HEADERS, timeout=8)
-    resp.raise_for_status()
-    return resp.json()["chart"]["result"][0]
+    url = (
+        f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded}"
+        f"?range={range_str}&interval={interval}&_={int(time.time())}"
+    )
+    response = requests.get(url, headers=HEADERS, timeout=10)
+    response.raise_for_status()
+    payload = response.json()
+    results = payload.get("chart", {}).get("result") or []
+    if not results:
+        error = payload.get("chart", {}).get("error")
+        raise RuntimeError(f"No Yahoo chart data for {ticker}: {error}")
+    return results[0]
 
 
 def fetch_daily_ohlcv_with_meta(ticker: str) -> tuple[pd.DataFrame, dict]:
-    result = _yahoo_chart_request(ticker, range_str="3mo", interval="1d")
+    result = _yahoo_chart_request(ticker, "3mo", "1d")
     meta = result.get("meta", {})
-    quote = result["indicators"]["quote"][0]
-
+    quote_list = result.get("indicators", {}).get("quote") or []
+    if not quote_list:
+        raise RuntimeError(f"Missing daily quote data for {ticker}")
+    quote = quote_list[0]
     df = pd.DataFrame({
-        "Open": quote["open"],
-        "High": quote["high"],
-        "Low": quote["low"],
-        "Close": quote["close"],
-        "Volume": quote["volume"],
+        "Open": quote.get("open"),
+        "High": quote.get("high"),
+        "Low": quote.get("low"),
+        "Close": quote.get("close"),
+        "Volume": quote.get("volume"),
     }).dropna(subset=["Close", "High", "Low"])
+    if df.empty:
+        raise RuntimeError(f"Empty daily candles for {ticker}")
     df["Volume"] = df["Volume"].fillna(0)
 
+    # Only overwrite today's candle when Yahoo says the current regular session is live.
     live_price = meta.get("regularMarketPrice")
-    if live_price and len(df) > 0:
-        lp = float(live_price)
-        df.iloc[-1, df.columns.get_loc("Close")] = lp
-        if lp > float(df["High"].iloc[-1]):
-            df.iloc[-1, df.columns.get_loc("High")] = lp
-        if lp < float(df["Low"].iloc[-1]):
-            df.iloc[-1, df.columns.get_loc("Low")] = lp
-
+    if live_price:
+        last = df.index[-1]
+        price = float(live_price)
+        df.loc[last, "Close"] = price
+        df.loc[last, "High"] = max(float(df.loc[last, "High"]), price)
+        df.loc[last, "Low"] = min(float(df.loc[last, "Low"]), price)
     return df, meta
 
 
-def fetch_today_5m_intraday_metrics(ticker: str) -> Optional[dict]:
+def fetch_today_5m_intraday_metrics(ticker: str, market: Optional[str] = None) -> Optional[dict]:
+    """Return metrics only when candles belong to today's market-local session."""
+    market = market or ("IN" if ticker.endswith(".NS") else "US")
     try:
-        result = _yahoo_chart_request(ticker, range_str="5d", interval="5m")
-        timestamps = result.get("timestamp", [])
-        quote = result["indicators"]["quote"][0]
-        if not timestamps:
+        result = _yahoo_chart_request(ticker, "5d", "5m")
+        timestamps = result.get("timestamp") or []
+        quote_list = result.get("indicators", {}).get("quote") or []
+        if not timestamps or not quote_list:
             return None
 
-        df5 = pd.DataFrame({
-            "ts": pd.to_datetime(timestamps, unit="s"),
-            "Open": quote["open"],
-            "High": quote["high"],
-            "Low": quote["low"],
-            "Close": quote["close"],
-            "Volume": quote["volume"],
+        tz = _market_timezone(market)
+        ts = pd.to_datetime(timestamps, unit="s", utc=True).tz_convert(tz)
+        quote = quote_list[0]
+        df = pd.DataFrame({
+            "ts": ts,
+            "Open": quote.get("open"),
+            "High": quote.get("high"),
+            "Low": quote.get("low"),
+            "Close": quote.get("close"),
+            "Volume": quote.get("volume"),
         }).dropna(subset=["Close", "High", "Low"])
-        df5["Volume"] = df5["Volume"].fillna(0)
-        if df5.empty:
+        if df.empty:
             return None
+        df["Volume"] = df["Volume"].fillna(0)
 
-        latest_date = df5["ts"].dt.date.iloc[-1]
-        today_df = df5[df5["ts"].dt.date == latest_date].copy()
+        today = datetime.now(tz).date()
+        today_df = df[df["ts"].dt.date == today].copy()
         if len(today_df) < 3:
             return None
 
-        tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3
-        cum_vol = today_df["Volume"].sum()
-        intraday_vwap = float((tp * today_df["Volume"]).sum() / cum_vol) if cum_vol > 0 else float(today_df["Close"].iloc[-1])
+        typical = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3
+        volume = float(today_df["Volume"].sum())
+        if volume <= 0:
+            return None
+        vwap = float((typical * today_df["Volume"]).sum() / volume)
 
-        orh = float(today_df["High"].iloc[:3].max())
-        orl = float(today_df["Low"].iloc[:3].min())
-
-        curr_close = float(today_df["Close"].iloc[-1])
-        prev_3_close = float(today_df["Close"].iloc[-3])
-        # Allow tiny 0.15% consolidation pullback as long as it isn't actively dumping
-        is_not_dumping = curr_close >= (prev_3_close * 0.9985)
-        is_not_bouncing = curr_close <= (prev_3_close * 1.0015)
-
-        recent_low = float(today_df["Low"].tail(6).min())
-        recent_high = float(today_df["High"].tail(6).max())
+        opening = today_df.iloc[:3]
+        current = float(today_df["Close"].iloc[-1])
+        close_3_ago = float(today_df["Close"].iloc[-3])
+        pullback_pct = ((current - close_3_ago) / close_3_ago) * 100 if close_3_ago else -99
+        recent = today_df.tail(6)
 
         return {
-            "intraday_vwap": round(intraday_vwap, 2),
-            "above_intraday_vwap": curr_close >= (intraday_vwap * 0.999),
-            "above_orh": curr_close > orh,
-            "below_orl": curr_close < orl,
-            "is_not_dumping": is_not_dumping,
-            "is_not_bouncing": is_not_bouncing,
-            "recent_5m_low": round(recent_low, 2),
-            "recent_5m_high": round(recent_high, 2),
+            "intraday_verified": True,
+            "intraday_vwap": round(vwap, 2),
+            "above_intraday_vwap": current >= vwap * 0.999,
+            "below_intraday_vwap": current <= vwap * 1.001,
+            "above_orh": current > float(opening["High"].max()),
+            "below_orl": current < float(opening["Low"].min()),
+            "pullback_pct_3bars": round(pullback_pct, 3),
+            "is_not_dumping": pullback_pct >= -0.45,
+            "is_not_bouncing": pullback_pct <= 0.45,
+            "recent_5m_low": round(float(recent["Low"].min()), 2),
+            "recent_5m_high": round(float(recent["High"].max()), 2),
+            "last_5m_price": round(current, 2),
         }
-    except Exception:
+    except Exception as exc:
+        logger.debug("[5M] %s: %s", ticker, exc)
         return None
 
 
 def fetch_market_trend(market: str) -> dict:
-    idx_ticker = "^NSEI" if market == "IN" else "^IXIC"
-    idx_name = "NIFTY 50" if market == "IN" else "NASDAQ"
+    ticker = "^NSEI" if market == "IN" else "^IXIC"
+    name = "NIFTY 50" if market == "IN" else "NASDAQ"
     try:
-        df, meta = fetch_daily_ohlcv_with_meta(idx_ticker)
-        curr = float(meta.get("regularMarketPrice") or df["Close"].iloc[-1])
-        prev = float(meta.get("chartPreviousClose") or df["Close"].iloc[-2])
+        df, meta = fetch_daily_ohlcv_with_meta(ticker)
+        current = float(meta.get("regularMarketPrice") or df["Close"].iloc[-1])
+        previous = float(meta.get("chartPreviousClose") or df["Close"].iloc[-2])
         ema9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
-        chg_pct = ((curr - prev) / prev) * 100
-        trend = "BULLISH" if (curr > ema9 and chg_pct >= -0.25) else "BEARISH"
-        return {
-            "index": idx_name,
-            "trend": trend,
-            "change_pct": round(chg_pct, 2),
-            "level": round(curr, 2),
-        }
-    except Exception:
-        return {"index": idx_name, "trend": "NEUTRAL", "change_pct": 0.0, "level": 0.0}
+        change = ((current - previous) / previous) * 100 if previous else 0.0
+        if current > ema9 and change > 0.15:
+            trend = "BULLISH"
+        elif current < ema9 and change < -0.15:
+            trend = "BEARISH"
+        else:
+            trend = "NEUTRAL"
+        return {"index": name, "trend": trend, "change_pct": round(change, 2), "level": round(current, 2)}
+    except Exception as exc:
+        logger.warning("[INDEX] Could not fetch %s: %s", name, exc)
+        return {"index": name, "trend": "NEUTRAL", "change_pct": 0.0, "level": 0.0}
 
 
 def fetch_free_news(ticker: str, market: str) -> List[str]:
-    clean_name = ticker.replace(".NS", "")
-    query = (clean_name + " stock NSE") if market == "IN" else (clean_name + " stock")
-    encoded = urllib.parse.quote(query)
-    rss_url = (
+    clean = ticker.replace(".NS", "")
+    query = f"{clean} stock NSE" if market == "IN" else f"{clean} stock"
+    url = (
         "https://news.google.com/rss/search?q="
-        + encoded
+        + urllib.parse.quote(query)
         + "+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
     )
     try:
-        resp = requests.get(rss_url, headers=HEADERS, timeout=5)
-        feed = feedparser.parse(resp.content)
+        response = requests.get(url, headers=HEADERS, timeout=6)
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
         return [entry.title for entry in feed.entries[:3]]
     except Exception:
         return []
@@ -268,154 +307,182 @@ def fetch_free_news(ticker: str, market: str) -> List[str]:
 
 def compute_rsi_14(series: pd.Series) -> float:
     delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    last_loss = float(loss.iloc[-1])
+    gains = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    losses = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    last_loss = float(losses.iloc[-1])
     if last_loss == 0:
         return 100.0
-    rs = float(gain.iloc[-1]) / last_loss
+    rs = float(gains.iloc[-1]) / last_loss
     return round(100 - (100 / (1 + rs)), 1)
 
 
-def compute_single_stock_metrics(ticker: str, market: str, market_trend_dir: str = "NEUTRAL") -> Optional[Dict]:
-    df, meta = fetch_daily_ohlcv_with_meta(ticker)
-    if len(df) < 25:
+def compute_single_stock_metrics(
+    ticker: str, market: str, market_trend_dir: str = "NEUTRAL"
+) -> Optional[Dict]:
+    try:
+        df, meta = fetch_daily_ohlcv_with_meta(ticker)
+        if len(df) < 25:
+            return None
+
+        clean = ticker.replace(".NS", "")
+        price = float(meta.get("regularMarketPrice") or df["Close"].iloc[-1])
+        previous_close = float(meta.get("chartPreviousClose") or df["Close"].iloc[-2])
+        current_open = float(df["Open"].iloc[-1] or previous_close)
+        if min(price, previous_close, current_open) <= 0:
+            return None
+
+        pdh = float(df["High"].iloc[-2])
+        pdl = float(df["Low"].iloc[-2])
+        day_change = (price - previous_close) / previous_close * 100
+        momentum = (price - current_open) / current_open * 100
+        pdh_breakout = price > pdh
+        pdl_breakdown = price < pdl
+
+        day_fraction = _get_market_day_fraction(market)
+        average_daily_volume = float(df["Volume"].iloc[-15:-1].mean())
+        current_volume = float(meta.get("regularMarketVolume") or df["Volume"].iloc[-1])
+        expected_volume = average_daily_volume * day_fraction
+        rvol = current_volume / expected_volume if expected_volume > 0 else 0.0
+
+        # This is a multi-day volume-weighted reference, NOT today's VWAP.
+        typical = (df["High"] + df["Low"] + df["Close"]) / 3
+        vol5 = float(df["Volume"].tail(5).sum())
+        daily_reference = (
+            float((typical.tail(5) * df["Volume"].tail(5)).sum() / vol5)
+            if vol5 > 0 else price
+        )
+
+        rsi = compute_rsi_14(df["Close"])
+        ema9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
+        ema20 = float(df["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
+        ema_bullish = ema9 > ema20
+
+        support = float(df["Low"].iloc[-15:-1].min())
+        resistance = float(df["High"].iloc[-41:-1].max())
+        near_resistance = float(df["High"].iloc[-15:-1].max())
+
+        tr = pd.concat([
+            df["High"] - df["Low"],
+            (df["High"] - df["Close"].shift()).abs(),
+            (df["Low"] - df["Close"].shift()).abs(),
+        ], axis=1).max(axis=1)
+        atr = float(tr.tail(14).mean())
+        atr_pct = atr / price * 100
+
+        projected_volume = current_volume / max(day_fraction, 0.12)
+        turnover = price * projected_volume / (1e7 if market == "IN" else 1e6)
+        liquidity_threshold = MIN_TURNOVER_CRORE_IN if market == "IN" else MIN_TURNOVER_MILLION_US
+        liquidity_ok = turnover >= liquidity_threshold
+
+        # Daily technical ranking: 0-100. It is not a probability.
+        bull = 0
+        bear = 0
+        if rvol >= 1.8:
+            bull += 20; bear += 20
+        elif rvol >= MIN_INTRADAY_RVOL:
+            bull += 15; bear += 15
+        elif rvol >= 0.8:
+            bull += 9; bear += 9
+
+        if atr_pct >= 0.7:
+            bull += 5; bear += 5
+        if liquidity_ok:
+            bull += 8; bear += 8
+        else:
+            bull -= 7; bear -= 7
+
+        if day_change >= 0.25 and momentum >= 0.10:
+            bull += 13
+        elif day_change < -0.15:
+            bull -= 12
+        if day_change <= -0.25 and momentum <= -0.10:
+            bear += 13
+        elif day_change > 0.15:
+            bear -= 12
+
+        if price >= daily_reference:
+            bull += 5
+        else:
+            bear += 5
+        if ema_bullish:
+            bull += 12
+        else:
+            bear += 12
+        if 48 <= rsi <= 72:
+            bull += 10
+        if 28 <= rsi <= 52:
+            bear += 10
+        if pdh_breakout:
+            bull += 12
+        if pdl_breakdown:
+            bear += 12
+        if market_trend_dir == "BULLISH":
+            bull += 4
+        elif market_trend_dir == "BEARISH":
+            bear += 4
+
+        bias = "BUY" if bull >= bear else "SHORT"
+        score = max(bull, bear)
+        overextended = (
+            abs(day_change) > (4.2 if clean in CIRCUIT_PRONE_TICKERS else 6.0)
+            or rsi > 78 or rsi < 22
+        )
+        if overextended:
+            score -= 20
+
+        return {
+            "raw_ticker": ticker,
+            "ticker": clean,
+            "price": round(price, 2),
+            "rvol": round(rvol, 2),
+            "momentum_pct": round(momentum, 2),
+            "day_change_pct": round(day_change, 2),
+            "vwap": round(daily_reference, 2),
+            "daily_reference": round(daily_reference, 2),
+            "above_vwap": price >= daily_reference,
+            "intraday_verified": False,
+            "rsi_14": rsi,
+            "ema_9": round(ema9, 2),
+            "ema_20": round(ema20, 2),
+            "ema_bullish": ema_bullish,
+            "pdh": round(pdh, 2),
+            "pdl": round(pdl, 2),
+            "pdh_breakout": pdh_breakout,
+            "pdl_breakdown": pdl_breakdown,
+            "support": round(support, 2),
+            "resistance": round(resistance, 2),
+            "near_resistance": round(near_resistance, 2),
+            "is_overextended": overextended,
+            "atr_val": round(atr, 2),
+            "atr_pct": round(atr_pct, 2),
+            "turnover_unit": round(turnover, 2),
+            "liquidity_ok": liquidity_ok,
+            "spread_quality": "LIQUIDITY_OK" if liquidity_ok else "LOW_TURNOVER",
+            "bias": bias,
+            "quant_score": max(0, min(95, int(score))),
+        }
+    except Exception as exc:
+        logger.debug("[METRICS] %s failed: %s", ticker, exc)
         return None
 
-    clean_ticker = ticker.replace(".NS", "")
-    curr_price = float(meta.get("regularMarketPrice") or df["Close"].iloc[-1])
-    prev_close = float(meta.get("chartPreviousClose") or df["Close"].iloc[-2])
-    curr_open = float(df["Open"].iloc[-1]) or prev_close
 
-    pdh = float(df["High"].iloc[-2])
-    pdl = float(df["Low"].iloc[-2])
-    pdh_breakout = curr_price > pdh
-    pdl_breakdown = curr_price < pdl
+def _position_size(price: float, stop_price: float, capital: float, max_risk: float) -> int:
+    if price <= 0:
+        return 0
+    risk_per_share = abs(price - stop_price)
+    if risk_per_share <= 0:
+        return 0
+    # Never force quantity to 1: that can breach the capital/risk budget.
+    return max(0, min(int(capital // price), int(max_risk // risk_per_share)))
 
-    momentum_pct = ((curr_price - curr_open) / curr_open) * 100
-    day_change_pct = ((curr_price - prev_close) / prev_close) * 100
 
-    # Time-of-Day Adjusted RVOL (So 9:45 AM volume is compared fairly against 9:45 AM pace!)
-    avg_vol = float(df["Volume"].iloc[-15:-1].mean())
-    curr_vol = float(meta.get("regularMarketVolume") or df["Volume"].iloc[-1])
-    day_fraction = _get_market_day_fraction(market)
-    expected_vol_by_now = avg_vol * day_fraction
-    rvol = curr_vol / expected_vol_by_now if expected_vol_by_now > 0 else 1.0
-
-    typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
-    vol_5d = df["Volume"].tail(5).sum()
-    vwap = float((typical_price * df["Volume"]).tail(5).sum() / vol_5d) if vol_5d > 0 else curr_price
-    above_vwap = curr_price >= vwap
-
-    rsi_14 = compute_rsi_14(df["Close"])
-    ema_9 = float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
-    ema_20 = float(df["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
-    ema_bullish = ema_9 > ema_20
-
-    support = float(df["Low"].iloc[-15:-1].min())
-    resistance = float(df["High"].iloc[-41:-1].max())
-    near_resistance = float(df["High"].iloc[-15:-1].max())
-
-    tr = pd.concat([
-        df["High"] - df["Low"],
-        (df["High"] - df["Close"].shift()).abs(),
-        (df["Low"] - df["Close"].shift()).abs(),
-    ], axis=1).max(axis=1)
-    atr_val = float(tr.tail(14).mean())
-    atr_pct = (atr_val / curr_price) * 100
-
-    # Pace-adjusted turnover so morning liquidity isn't penalized
-    projected_daily_vol = curr_vol / day_fraction
-    turnover_unit = (curr_price * projected_daily_vol) / 1e7 if market == "IN" else (curr_price * projected_daily_vol) / 1e6
-    spread_quality = "NARROW" if turnover_unit >= 25 else "WIDE"
-
-    # --- CALIBRATED SCORING (75+ is achievable for top 2-4 stocks daily) ---
-    base_score = 0
-    if rvol >= 1.8:
-        base_score += 24
-    elif rvol >= 1.25:
-        base_score += 18
-    elif rvol >= 0.9:
-        base_score += 12
-
-    if atr_pct >= 1.1:
-        base_score += 6
-    if spread_quality == "NARROW":
-        base_score += 6
-    else:
-        base_score -= 15
-
-    # Bullish Score
-    bull_score = base_score
-    if day_change_pct >= 0.35 and momentum_pct >= 0.15:
-        bull_score += 15
-    elif day_change_pct < -0.1:
-        bull_score -= 18  # Don't buy red stocks
-
-    if above_vwap:
-        bull_score += 14
-    if ema_bullish:
-        bull_score += 14
-    if 50 <= rsi_14 <= 72:
-        bull_score += 12
-    if pdh_breakout:
-        bull_score += 10
-    if market_trend_dir == "BULLISH":
-        bull_score += 5
-
-    # Bearish Score
-    bear_score = base_score
-    if day_change_pct <= -0.35 and momentum_pct <= -0.15:
-        bear_score += 15
-    elif day_change_pct > 0.1:
-        bear_score -= 18
-
-    if not above_vwap:
-        bear_score += 14
-    if not ema_bullish:
-        bear_score += 14
-    if 28 <= rsi_14 <= 50:
-        bear_score += 12
-    if pdl_breakdown:
-        bear_score += 10
-    if market_trend_dir == "BEARISH":
-        bear_score += 5
-
-    bias = "BUY" if bull_score >= bear_score else "SHORT"
-    score = max(bull_score, bear_score)
-
-    max_safe_move = 4.2 if clean_ticker in CIRCUIT_PRONE_TICKERS else 6.0
-    is_overextended = abs(day_change_pct) > max_safe_move or rsi_14 > 76 or rsi_14 < 24
-    if is_overextended:
-        score -= 25
-
-    return {
-        "raw_ticker": ticker,
-        "ticker": clean_ticker,
-        "price": round(curr_price, 2),
-        "rvol": round(rvol, 2),
-        "momentum_pct": round(momentum_pct, 2),
-        "day_change_pct": round(day_change_pct, 2),
-        "vwap": round(vwap, 2),
-        "above_vwap": above_vwap,
-        "rsi_14": rsi_14,
-        "ema_9": round(ema_9, 2),
-        "ema_20": round(ema_20, 2),
-        "ema_bullish": ema_bullish,
-        "pdh": round(pdh, 2),
-        "pdl": round(pdl, 2),
-        "pdh_breakout": pdh_breakout,
-        "pdl_breakdown": pdl_breakdown,
-        "support": round(support, 2),
-        "resistance": round(resistance, 2),
-        "near_resistance": round(near_resistance, 2),
-        "is_overextended": is_overextended,
-        "atr_val": round(atr_val, 2),
-        "atr_pct": round(atr_pct, 2),
-        "spread_quality": spread_quality,
-        "bias": bias,
-        "quant_score": max(10, min(95, score)),
-    }
+def _set_watch_status(item: dict, reason: str, score: Optional[int] = None) -> None:
+    item["style"] = "WATCHLIST"
+    item["direction"] = item.get("bias", "AVOID")
+    item["setup_score"] = int(score if score is not None else item.get("quant_score", 0))
+    item["win_prob"] = item["setup_score"]  # legacy frontend compatibility; NOT probability
+    item["reason"] = reason
+    item["is_red"] = item["setup_score"] < WATCHLIST_SCORE
 
 
 def run_intraday_screener(
@@ -423,204 +490,230 @@ def run_intraday_screener(
     model_name: str = "gemini-4-argon",
     top_n: int = 12,
 ) -> dict:
-    start_ts = time.time()
+    started = time.time()
     logs: List[str] = []
+    market = market.upper()
+    if market not in WATCHLIST:
+        market = "IN"
 
-    raw_tickers = WATCHLIST.get(market, WATCHLIST["IN"])
-    tickers = list(dict.fromkeys(raw_tickers))
+    tickers = list(dict.fromkeys(WATCHLIST[market]))
     currency = "₹" if market == "IN" else "$"
     capital = CAPITAL_INR if market == "IN" else 2000
     max_risk = MAX_RISK_PER_TRADE_INR if market == "IN" else MAX_RISK_PER_TRADE_USD
 
-    init_msg = "[START] Scanning %d unique stocks (%s) | Max Loss Cap: %s%d/trade" % (
-        len(tickers), market, currency, max_risk
-    )
-    logger.info(init_msg)
-    logs.append(init_msg)
-
+    logs.append(f"[START] Scanning {len(tickers)} stocks ({market}); risk budget {currency}{max_risk}.")
     market_trend = fetch_market_trend(market)
-    trend_msg = "[INDEX] %s is %s (%s%%) at %s." % (
-        market_trend["index"], market_trend["trend"], market_trend["change_pct"], market_trend["level"]
+    logs.append(
+        f"[INDEX] {market_trend['index']} {market_trend['trend']} "
+        f"({market_trend['change_pct']}%) at {market_trend['level']}."
     )
-    logger.info(trend_msg)
-    logs.append(trend_msg)
 
-    stage1_list = []
+    stage1: List[dict] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        future_to_ticker = {
+        futures = {
             pool.submit(compute_single_stock_metrics, ticker, market, market_trend["trend"]): ticker
             for ticker in tickers
         }
-        for fut in as_completed(future_to_ticker):
-            tkr = future_to_ticker[fut]
+        for future in as_completed(futures):
+            ticker = futures[future]
             try:
-                metrics = fut.result()
-                if metrics:
-                    stage1_list.append(metrics)
-            except Exception as e:
-                logger.warning("[DATA] Skipped %s (%s)", tkr, type(e).__name__)
+                result = future.result()
+                if result:
+                    stage1.append(result)
+            except Exception as exc:
+                logs.append(f"[DATA] {ticker} skipped: {type(exc).__name__}")
 
-    stage2_candidates = sorted(stage1_list, key=lambda x: x["quant_score"], reverse=True)[:16]
+    stage2 = sorted(stage1, key=lambda x: x["quant_score"], reverse=True)[:MAX_STAGE2_CANDIDATES]
+    logs.append(f"[STAGE 1] {len(stage1)} stocks had usable daily data; verifying top {len(stage2)}.")
 
-    # STAGE 2: Verify with Today's 5-Minute Candles
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        future_to_item = {
-            pool.submit(fetch_today_5m_intraday_metrics, item["raw_ticker"]): item
-            for item in stage2_candidates
+    # Fetch 5m data independently. A failed future does not abort the complete scan.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {
+            pool.submit(fetch_today_5m_intraday_metrics, item["raw_ticker"], market): item
+            for item in stage2
         }
-        for fut in as_completed(future_to_item):
-            item = future_to_item[fut]
-            m5 = fut.result()
-            if m5:
-                item["vwap"] = m5["intraday_vwap"]
-                item["above_vwap"] = m5["above_intraday_vwap"]
-                item["is_not_dumping"] = m5["is_not_dumping"]
-                item["is_not_bouncing"] = m5["is_not_bouncing"]
-                item["recent_5m_low"] = m5["recent_5m_low"]
-                item["recent_5m_high"] = m5["recent_5m_high"]
+        for future in as_completed(futures):
+            item = futures[future]
+            try:
+                m5 = future.result()
+            except Exception:
+                m5 = None
+            if not m5:
+                item["intraday_verified"] = False
+                item["intraday_status"] = "No verified current-session 5-minute data"
+                continue
 
-                if item["bias"] == "BUY":
-                    if not m5["above_intraday_vwap"] or not m5["is_not_dumping"]:
-                        item["quant_score"] = max(15, item["quant_score"] - 25)
-                    elif m5["above_orh"]:
-                        item["quant_score"] = min(95, item["quant_score"] + 6)
-                else:
-                    if m5["above_intraday_vwap"] or not m5["is_not_bouncing"]:
-                        item["quant_score"] = max(15, item["quant_score"] - 25)
-                    elif m5["below_orl"]:
-                        item["quant_score"] = min(95, item["quant_score"] + 6)
+            item.update(m5)
+            item["vwap"] = m5["intraday_vwap"]
+            item["above_vwap"] = m5["above_intraday_vwap"]
+            item["price"] = m5["last_5m_price"]
+            item["intraday_status"] = "Verified"
+            if item["bias"] == "BUY":
+                if not m5["above_intraday_vwap"] or not m5["is_not_dumping"]:
+                    item["quant_score"] = max(0, item["quant_score"] - 18)
+                elif m5["above_orh"]:
+                    item["quant_score"] = min(95, item["quant_score"] + 5)
+            else:
+                if not m5["below_intraday_vwap"] or not m5["is_not_bouncing"]:
+                    item["quant_score"] = max(0, item["quant_score"] - 18)
+                elif m5["below_orl"]:
+                    item["quant_score"] = min(95, item["quant_score"] + 5)
 
-    quant_list = sorted(stage2_candidates, key=lambda x: x["quant_score"], reverse=True)[:top_n]
-    top_tickers_str = ", ".join(["%s(%s @ %s)" % (x["ticker"], x["quant_score"], x["price"]) for x in quant_list])
-    q_msg = "[5-MIN VERIFIED] Top %d live stocks: %s" % (len(quant_list), top_tickers_str)
-    logger.info(q_msg)
-    logs.append(q_msg)
+    ranked = sorted(stage2, key=lambda x: x["quant_score"], reverse=True)[:max(1, top_n)]
+    logs.append(
+        "[RANKED] " + ", ".join(
+            f"{x['ticker']}({x['quant_score']})" for x in ranked
+        )
+    )
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        future_to_item = {pool.submit(fetch_free_news, item["ticker"], market): item for item in quant_list}
-        for fut in as_completed(future_to_item):
-            item = future_to_item[fut]
+        futures = {pool.submit(fetch_free_news, x["ticker"], market): x for x in ranked}
+        for future in as_completed(futures):
             try:
-                item["headlines"] = fut.result()
+                futures[future]["headlines"] = future.result()
             except Exception:
-                item["headlines"] = []
+                futures[future]["headlines"] = []
 
-    ai_error, switch_notice, actual_model = "", "", model_name
+    ai_error = ""
+    actual_model = model_name
+    switch_notice = ""
     try:
         ai_map, actual_model, switch_notice = analyze_stocks_with_gemini(
-            quant_list, market_trend, logs=logs, model_name=model_name
+            ranked, market_trend, logs=logs, model_name=model_name
         )
-    except Exception as e:
-        ai_error = "%s: %s" % (type(e).__name__, e)
-        logger.error("[AI ERROR] %s", ai_error)
-        logs.append("[AI ERROR] " + ai_error)
+    except Exception as exc:
+        ai_error = f"{type(exc).__name__}: {exc}"
+        logs.append(f"[AI ERROR] {ai_error}")
         ai_map = {}
 
-    intraday_picks, delivery_picks, avoid_list = [], [], []
+    intraday_picks: List[dict] = []
+    delivery_picks: List[dict] = []
+    watchlist: List[dict] = []
+    avoid_list: List[dict] = []
 
-    for item in quant_list:
+    for item in ranked:
         ai = ai_map.get(item["ticker"])
         if ai:
-            style, direction, win_prob, reason = ai.trade_style, ai.direction, ai.win_probability, ai.reason
+            style = ai.trade_style
+            direction = ai.direction
+            score = int(getattr(ai, "setup_score", getattr(ai, "win_probability", item["quant_score"])))
+            reason = ai.reason
         else:
-            if item["quant_score"] >= 75 and item["rvol"] >= 1.25:
-                style, direction, win_prob = "INTRADAY", item["bias"], item["quant_score"]
-            elif item["quant_score"] >= 75 and item["ema_bullish"] and 50 <= item["rsi_14"] <= 70:
-                style, direction, win_prob = "DELIVERY_SWING", "BUY", item["quant_score"]
-            else:
-                style, direction, win_prob = "AVOID", "AVOID", min(50, item["quant_score"])
-            reason = item["headlines"][0] if item["headlines"] else "Live 5-min & daily trend setup"
+            score = int(item["quant_score"])
+            direction = item["bias"]
+            style = "INTRADAY" if score >= MIN_EXECUTION_SCORE else "WATCHLIST"
+            reason = "Rule-based technical ranking; AI verdict unavailable."
 
-        # --- SMART SAFETY OVERRIDES (Blocks falling knives & DIXON ceiling traps, allows HAL/TCS breakouts!) ---
-        if item["spread_quality"] == "WIDE":
-            style, direction, win_prob, reason = "AVOID", "AVOID", 45, "Skipped: Low liquidity / wide spread."
-        elif item["is_overextended"]:
-            style, direction, win_prob, reason = "AVOID", "AVOID", 45, f"Skipped: Overextended ({item['day_change_pct']}%, RSI {item['rsi_14']})."
-        elif direction == "BUY" and (not item["above_vwap"] or not item.get("is_not_dumping", True) or item["day_change_pct"] < 0):
-            style, direction, win_prob, reason = "AVOID", "AVOID", 45, "Skipped: Price is below Today's VWAP or dipping."
-        elif direction == "SHORT" and (item["above_vwap"] or not item.get("is_not_bouncing", True) or item["day_change_pct"] > 0):
-            style, direction, win_prob, reason = "AVOID", "AVOID", 45, "Skipped: Price is above Today's VWAP."
+        score = max(0, min(95, score))
+        price = float(item["price"])
+        item["setup_score"] = score
+        item["win_prob"] = score  # compatibility only; do not label this as probability in UI
+
+        # Hard safety gates: no intraday trade without verified same-day 5m VWAP.
+        hard_rejection = None
+        if item["is_overextended"]:
+            hard_rejection = "Overextended move or RSI extreme."
+        elif not item["liquidity_ok"]:
+            hard_rejection = "Turnover below the configured liquidity threshold."
+        elif style == "INTRADAY" and not item.get("intraday_verified"):
+            hard_rejection = "Intraday data/VWAP could not be verified for today's session."
+        elif style == "INTRADAY" and direction == "BUY" and item.get("intraday_verified"):
+            if not item["above_intraday_vwap"] or not item["is_not_dumping"]:
+                hard_rejection = "BUY setup failed the current-session VWAP/pullback check."
+        elif style == "INTRADAY" and direction == "SHORT" and item.get("intraday_verified"):
+            if not item["below_intraday_vwap"] or not item["is_not_bouncing"]:
+                hard_rejection = "SHORT setup failed the current-session VWAP/bounce check."
         elif style == "DELIVERY_SWING" and direction != "BUY":
-            style, direction, win_prob = "AVOID", "AVOID", 45
+            hard_rejection = "Delivery swing is restricted to BUY direction."
 
-        price = item["price"]
-        is_high_volume_breakout = item["pdh_breakout"] and item["rvol"] >= 1.35 and item["above_vwap"]
+        if hard_rejection:
+            _set_watch_status(item, hard_rejection, score)
+            watchlist.append(item)
+            continue
 
+        # A sub-75 score remains visible as a watchlist idea, never a trade.
+        if score < MIN_EXECUTION_SCORE or style == "AVOID" or direction == "AVOID":
+            _set_watch_status(item, reason or "Setup does not meet execution score.", score)
+            (watchlist if score >= WATCHLIST_SCORE else avoid_list).append(item)
+            continue
+
+        if style not in ("INTRADAY", "DELIVERY_SWING"):
+            _set_watch_status(item, "AI returned an unsupported trade style.", score)
+            watchlist.append(item)
+            continue
+
+        # Calculate trade levels. Do not permit quantity=1 to bypass risk limits.
         if style == "DELIVERY_SWING":
-            # Realistic 2.5% to 3.5% swing target
             raw_target = price + min(price * 0.035, max(price * 0.025, item["atr_val"] * 1.2))
-            # Only cap at 40-day resistance if NOT a high-volume breakout
-            if item["resistance"] > price * 1.005 and not is_high_volume_breakout:
-                target_price = min(raw_target, item["resistance"] * 0.996)
+            if item["resistance"] > price * 1.005 and not item["pdh_breakout"]:
+                target = min(raw_target, item["resistance"] * 0.996)
             else:
-                target_price = raw_target
-
-            upside_pct = ((target_price - price) / price) * 100
+                target = raw_target
+            upside_pct = (target - price) / price * 100
+            stop = price - max(price * 0.011, (target - price) * 0.5)
             if upside_pct < 1.8:
-                style, direction, win_prob = "AVOID", "AVOID", 50
-                reason = f"Skipped: 40-day Resistance at {item['resistance']} caps upside to {round(upside_pct, 1)}%."
-
-            sl_move = max(price * 0.011, (target_price - price) * 0.5)
-            sl_price = round(price - sl_move, 2)
-            target_price = round(target_price, 2)
+                _set_watch_status(item, "Nearby resistance leaves insufficient estimated swing upside.", score)
+                watchlist.append(item)
+                continue
         else:
-            # Intraday: Stop-loss 0.5% to 0.8%, Target 1.0% to 1.6% (Realistic 1:2 R:R)
-            sl_dist = min(price * 0.008, max(price * 0.005, item["atr_val"] * 0.35))
-            target_dist = sl_dist * 2.0
-
+            stop_distance = min(price * 0.008, max(price * 0.005, item["atr_val"] * 0.35))
+            target_distance = stop_distance * 2.0
             if direction == "SHORT":
-                sl_price = round(price + sl_dist, 2)
-                target_price = round(price - target_dist, 2)
+                stop, target = price + stop_distance, price - target_distance
             else:
-                raw_target = price + target_dist
-                if item["near_resistance"] > price * 1.003 and not is_high_volume_breakout:
-                    target_price = round(min(raw_target, item["near_resistance"] * 0.998), 2)
-                else:
-                    target_price = round(raw_target, 2)
-                sl_price = round(price - sl_dist, 2)
+                stop, target = price - stop_distance, price + target_distance
+                if item["near_resistance"] > price * 1.003 and not item["pdh_breakout"]:
+                    target = min(target, item["near_resistance"] * 0.998)
+                if (target - price) / price * 100 < 0.75:
+                    _set_watch_status(item, "Nearby resistance does not leave enough intraday reward.", score)
+                    watchlist.append(item)
+                    continue
 
-                if style == "INTRADAY" and ((target_price - price) / price) * 100 < 0.75:
-                    style, direction, win_prob = "AVOID", "AVOID", 50
-                    reason = f"Skipped: Resistance at {item['near_resistance']} blocks intraday target."
+        stop, target = round(stop, 2), round(target, 2)
+        qty = _position_size(price, stop, capital, max_risk)
+        if qty < 1:
+            _set_watch_status(
+                item,
+                "No valid quantity fits both the capital and per-trade risk limits.",
+                score,
+            )
+            watchlist.append(item)
+            continue
 
-        # Risk-Capped Position Sizing (Max loss ~₹450 if SL hits)
-        risk_per_share = max(0.05, abs(price - sl_price))
-        qty_by_capital = max(1, int(capital // price))
-        qty_by_risk = max(1, int(max_risk // risk_per_share))
-        qty = min(qty_by_capital, qty_by_risk)
-
-        pnl = calculate_groww_charges(price, target_price, qty, mode=style)
+        # Existing charge function estimates long-side charges; SHORT US/India charges differ.
+        pnl = calculate_groww_charges(price, target, qty, style)
         item.update({
             "style": style,
             "direction": direction,
-            "win_prob": win_prob,
+            "setup_score": score,
+            "win_prob": score,
             "reason": reason,
-            "target_price": target_price,
-            "sl_price": sl_price,
+            "target_price": target,
+            "sl_price": stop,
             **pnl,
         })
 
-        min_net_profit = 180 if market == "IN" else 12
-        if win_prob >= 75 and style == "INTRADAY" and direction in ("BUY", "SHORT") and item["net_profit"] >= min_net_profit:
+        minimum_net = 180 if market == "IN" else 12
+        if item["net_profit"] < minimum_net:
+            _set_watch_status(item, "Estimated net reward after charges is below the configured minimum.", score)
+            watchlist.append(item)
+        elif style == "INTRADAY":
             intraday_picks.append(item)
-        elif win_prob >= 75 and style == "DELIVERY_SWING" and direction == "BUY" and item["net_profit"] >= min_net_profit:
-            delivery_picks.append(item)
         else:
-            item["is_red"] = win_prob <= 55
-            avoid_list.append(item)
+            delivery_picks.append(item)
 
-    elapsed = round(time.time() - start_ts, 2)
-    fin_msg = (
-        "[DONE] Scan finished in %ss (model='%s') | Intraday: %d | Delivery: %d | Avoid/Wait: %d"
-        % (elapsed, actual_model, len(intraday_picks), len(delivery_picks), len(avoid_list))
+    elapsed = round(time.time() - started, 2)
+    logs.append(
+        f"[DONE] {elapsed}s | Intraday {len(intraday_picks)} | Delivery {len(delivery_picks)} "
+        f"| Watchlist {len(watchlist)} | Avoid {len(avoid_list)}."
     )
-    logger.info(fin_msg)
-    logs.append(fin_msg)
 
+    # Preserve the legacy response keys expected by existing frontends.
     return {
         "intraday": intraday_picks,
         "delivery": delivery_picks,
-        "others": avoid_list,
+        "watchlist": watchlist,
+        "others": watchlist + avoid_list,
         "capital": capital,
         "currency": currency,
         "market_trend": market_trend,
@@ -628,27 +721,28 @@ def run_intraday_screener(
         "switch_notice": switch_notice,
         "ai_error": ai_error,
         "logs": logs,
+        "score_label": "Technical setup score (not win probability)",
     }
 
 
 def handle_emergency_chat(question: str, market: str, model_name: str) -> dict:
-    upper_q = question.upper()
+    upper_question = question.upper()
     live_context = {"market": market}
-
     all_tickers = list(dict.fromkeys(WATCHLIST["IN"] + WATCHLIST["US"]))
-    for t in all_tickers:
-        clean = t.replace(".NS", "")
-        pattern = r"\b" + re.escape(clean) + r"\b"
-        if re.search(pattern, upper_q):
+
+    for ticker in all_tickers:
+        clean = ticker.replace(".NS", "")
+        if re.search(r"\b" + re.escape(clean) + r"\b", upper_question):
             try:
-                mkt = "IN" if t.endswith(".NS") else "US"
-                metrics = compute_single_stock_metrics(t, mkt)
-                m5 = fetch_today_5m_intraday_metrics(t)
-                if metrics and m5:
-                    metrics.update(m5)
-                live_context[clean] = metrics
-                logger.info("[CHAT] Attached live 5-min + daily technicals for %s", clean)
-            except Exception:
-                pass
+                stock_market = "IN" if ticker.endswith(".NS") else "US"
+                metrics = compute_single_stock_metrics(ticker, stock_market)
+                if metrics:
+                    intraday = fetch_today_5m_intraday_metrics(ticker, stock_market)
+                    if intraday:
+                        metrics.update(intraday)
+                        metrics["vwap"] = intraday["intraday_vwap"]
+                    live_context[clean] = metrics
+            except Exception as exc:
+                logger.warning("[CHAT] Could not fetch %s: %s", clean, exc)
 
     return ask_emergency_trade_advisor(question, live_context, model_name=model_name)
